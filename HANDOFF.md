@@ -21,7 +21,7 @@ AudioStretch 0.4.0 is the Titania port of Jupiter AudioStretch 0.3.0, redesigned
 
 ### Open points
 
-- `main` is pushed, but the GitHub repository's default branch is still `master` (the Jupiter 0.3.0 code).
+- `main` is the GitHub default branch. `master`, `jupiter` and `legacy-wpf` keep the earlier code.
 - Setup is not code-signed.
 
 ## Performance
