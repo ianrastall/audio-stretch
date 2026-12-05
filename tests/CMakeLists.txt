@@ -1,0 +1,28 @@
+add_executable(core_tests core/version_test.cpp core/transform_test.cpp core/render_test.cpp)
+target_link_libraries(core_tests PRIVATE core Catch2::Catch2WithMain)
+titania_set_warnings(core_tests)
+add_test(NAME core.version COMMAND core_tests "core publishes the release version")
+add_test(NAME core.transform COMMAND core_tests "~[audio]")
+add_test(NAME core.audio COMMAND core_tests "[audio]")
+set_tests_properties(core.audio PROPERTIES TIMEOUT 600)
+
+set(abi_work "${CMAKE_CURRENT_BINARY_DIR}/c_abi_work")
+file(MAKE_DIRECTORY "${abi_work}")
+add_executable(core_c_tests core_c/abi_test.c)
+target_link_libraries(core_c_tests PRIVATE core_c)
+titania_set_warnings(core_c_tests)
+add_test(NAME c_abi.session COMMAND core_c_tests "${abi_work}")
+
+add_test(NAME cli.version COMMAND cli --version)
+set_tests_properties(cli.version PROPERTIES PASS_REGULAR_EXPRESSION "^audio-stretch-cli ${PROJECT_VERSION}")
+
+if(TITANIA_BUILD_GUI)
+    add_executable(viewmodel_tests viewmodels/main_view_model_test.cpp)
+    target_link_libraries(viewmodel_tests PRIVATE viewmodels core Catch2::Catch2)
+    titania_set_warnings(viewmodel_tests)
+    add_test(NAME viewmodels.main COMMAND viewmodel_tests)
+    titania_qt_test_environment(viewmodels.main)
+
+    titania_add_smoke_test(app)
+    titania_add_style_check("${PROJECT_SOURCE_DIR}/app" "${PROJECT_SOURCE_DIR}/viewmodels" "${PROJECT_SOURCE_DIR}/services")
+endif()

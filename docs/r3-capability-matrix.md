@@ -1,8 +1,6 @@
 # Rubber Band R3 capability matrix
 
-Generated from the supplied XML manual, product version 4.0.0. Its executable SHA-256 matches the executable in the official Windows ZIP fetched for this release. Source XML option IDs and detailed interactions remain authoritative reference data; the application must validate them against each supported binary version.
-
-Executable SHA-256: `f4cd498f36e22e624268e3e5aa47803449cb786f7850b83ddd26324162fcdb8a`.
+Generated from `docs/rubberband-r3-help.xml`, product version 4.0.0, and kept for AudioStretch 0.4.0, which links the Rubber Band 4.0.0 library from vcpkg instead of running `rubberband-r3.exe`. "Implemented" means AudioStretch reproduces the option's effect through the library with the same processing as the 4.0.0 command-line program (`main/main.cpp`): block size, study pass, start padding and delay, map application, clipping recovery and option flags.
 
 | CLI option | Frontend status | Meaning |
 | --- | --- | --- |
@@ -36,8 +34,8 @@ Executable SHA-256: `f4cd498f36e22e624268e3e5aa47803449cb786f7850b83ddd26324162f
 | `--precise` | Reference only: accepted no-op | Compatibility option; accepted and ignored. |
 | `--debug` | Implemented | Select the library debug level. |
 | `--quiet` | Implemented | Suppress progress and most informational output. |
-| `--version` | Tool information/help | Print 4.0.0 to standard error and exit successfully. |
-| `--help` | Tool information/help | Print normal help to standard error. |
-| `--full-help` | Tool information/help | Print all options and crispness presets to standard error. |
+| `--version` | Tool information/help | The Help > Rubber Band reference header and each render receipt name the linked library versions. |
+| `--help` | Tool information/help | Help > Rubber Band reference shows the manual. |
+| `--full-help` | Tool information/help | Help > Rubber Band reference shows the manual. |
 
 “Full R3 frontend” means all meaningful R3 processing capabilities, including dynamic maps. It does not mean presenting R2-only options as effective R3 controls. Administration switches become help/tool information, while ignored compatibility switches stay documented rather than becoming enabled controls.

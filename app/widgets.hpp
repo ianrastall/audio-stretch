@@ -1,0 +1,18 @@
+#pragma once
+
+#include <QString>
+
+class QFont;
+class QLabel;
+class QWidget;
+
+namespace audiostretch::ui {
+
+// Cascadia Mono, falling back to Consolas, at the system size (style.md section 3).
+[[nodiscard]] QFont fixedFont();
+
+// A word-wrapped caption that shows text in the titania-ui error color, or hides when empty.
+[[nodiscard]] QLabel* errorCaption(QWidget* parent);
+void setErrorText(QLabel* caption, const QString& text);
+
+}

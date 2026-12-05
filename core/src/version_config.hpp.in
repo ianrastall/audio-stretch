@@ -1,0 +1,3 @@
+#pragma once
+
+#define AUDIOSTRETCH_PROJECT_VERSION "@PROJECT_VERSION@"

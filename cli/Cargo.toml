@@ -1,9 +1,0 @@
-[package]
-name = "audio-stretch-cli"
-version = "0.3.0"
-edition = "2024"
-
-[dependencies]
-audio-stretch-core = { path = "../core" }
-
-serde_json = "=1.0.154"
