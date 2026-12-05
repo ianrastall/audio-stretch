@@ -21,8 +21,7 @@ AudioStretch 0.4.0 is the Titania port of Jupiter AudioStretch 0.3.0, redesigned
 
 ### Open points
 
-- The GitHub repository's default branch is still `master`; local `main` has not been pushed.
-- titania-ui v0.3.0 is tagged locally. A clean build without `CMakeUserPresets.json` needs that tag on GitHub.
+- `main` is pushed, but the GitHub repository's default branch is still `master` (the Jupiter 0.3.0 code).
 - Setup is not code-signed.
 
 ## Performance
