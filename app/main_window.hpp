@@ -11,6 +11,7 @@ class QLineEdit;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
+class QSlider;
 class QSpinBox;
 
 namespace ads {
@@ -34,7 +35,7 @@ class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(MainViewModel& viewModel, QWidget* parent = nullptr);
 
-    // Exercises the panes, menus, maps editor, reference and settings; used by the offscreen app.smoke test.
+    // Exercises the panes, menus, preview controls, reference and settings; used by the offscreen app.smoke test.
     [[nodiscard]] bool smokeTest();
 
 protected:
@@ -53,6 +54,7 @@ private:
     void refreshTransform();
     void refreshOutput();
     void refreshMaps();
+    void refreshTempo();
     void refreshPlan();
     void refreshJob();
     void refreshPlayback();
@@ -66,7 +68,6 @@ private:
     void exportJob();
     void exportReceipt();
     void exportReplayScript();
-    void editMaps();
     void clearMaps();
     void showReference();
     void showSettings();
@@ -105,9 +106,17 @@ private:
     QSpinBox* debugLevel_ = nullptr;
     QCheckBox* diagnosticTicks_ = nullptr;
 
-    QLabel* mapsSummary_ = nullptr;
-    QPushButton* editMapsButton_ = nullptr;
-    QPushButton* clearMapsButton_ = nullptr;
+    QLabel* tempoSummary_ = nullptr;
+    QCheckBox* steadyTempo_ = nullptr;
+    QLabel* steadyNote_ = nullptr;
+
+    QPushButton* previewButton_ = nullptr;
+    QPushButton* originalButton_ = nullptr;
+    QPushButton* stopButton_ = nullptr;
+    QSlider* position_ = nullptr;
+    QLabel* positionText_ = nullptr;
+    bool updatingPosition_ = false;
+    int shownPlayback_ = -1;
 
     QComboBox* container_ = nullptr;
     QComboBox* encoding_ = nullptr;
@@ -123,6 +132,7 @@ private:
     QLabel* planDuration_ = nullptr;
     QLabel* planWarnings_ = nullptr;
     QLabel* planError_ = nullptr;
+    QLabel* jobMaps_ = nullptr;
     QPlainTextEdit* command_ = nullptr;
     QPlainTextEdit* log_ = nullptr;
 
@@ -132,10 +142,11 @@ private:
     QAction* exportJob_ = nullptr;
     QAction* exportReceipt_ = nullptr;
     QAction* exportScript_ = nullptr;
-    QAction* playSource_ = nullptr;
+    QAction* previewStretched_ = nullptr;
+    QAction* previewOriginal_ = nullptr;
+    QAction* compare_ = nullptr;
     QAction* playOutput_ = nullptr;
     QAction* stopPlayback_ = nullptr;
-    QAction* editMaps_ = nullptr;
     QAction* clearMaps_ = nullptr;
     QAction* cancelRender_ = nullptr;
 

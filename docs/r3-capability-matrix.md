@@ -1,6 +1,6 @@
 # Rubber Band R3 capability matrix
 
-Generated from `docs/rubberband-r3-help.xml`, product version 4.0.0, and kept for AudioStretch 0.4.0, which links the Rubber Band 4.0.0 library from vcpkg instead of running `rubberband-r3.exe`. "Implemented" means AudioStretch reproduces the option's effect through the library with the same processing as the 4.0.0 command-line program (`main/main.cpp`): block size, study pass, start padding and delay, map application, clipping recovery and option flags.
+Generated from `docs/rubberband-r3-help.xml`, product version 4.0.0, and kept for AudioStretch 0.5.0, which links the Rubber Band 4.0.0 library from vcpkg instead of running `rubberband-r3.exe`. "Implemented" means AudioStretch reproduces the option's effect through the library with the same processing as the 4.0.0 command-line program (`main/main.cpp`): block size, study pass, start padding and delay, map application, clipping recovery and option flags.
 
 | CLI option | Frontend status | Meaning |
 | --- | --- | --- |
@@ -9,9 +9,9 @@ Generated from `docs/rubberband-r3-help.xml`, product version 4.0.0, and kept fo
 | `--duration` | Implemented | Make the output approximately SECONDS long. |
 | `--pitch` | Implemented | Raise pitch by SEMITONES; negative values lower it. |
 | `--frequency` | Implemented | Multiply frequencies by RATIO. |
-| `--timemap` | Implemented | Read a source-frame to target-frame key map from FILE. |
-| `--pitchmap` | Implemented | Read input-frame and semitone-offset pairs from FILE. |
-| `--freqmap` | Implemented | Read input-frame and frequency-multiplier pairs from FILE. |
+| `--timemap` | Implemented | Read a source-frame to target-frame key map from FILE. In the app, made automatically by **Even out tempo drift** (`--steady-tempo` in the CLI) or brought by a render job. |
+| `--pitchmap` | Implemented | Read input-frame and semitone-offset pairs from FILE. CLI and render jobs; the app has no editor. |
+| `--freqmap` | Implemented | Read input-frame and frequency-multiplier pairs from FILE. CLI and render jobs; the app has no editor. |
 | `--fast` | Reference only: R2 outside this frontend | Use the lower-CPU R2 (Faster) engine. |
 | `--fine` | Implemented | Use the higher-quality, higher-CPU R3 (Finer) engine. |
 | `--formant` | Implemented | Preserve the formant envelope during pitch shifting. |

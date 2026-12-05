@@ -16,6 +16,7 @@ extern "C" {
 #include <array>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace audiostretch {
@@ -105,6 +106,8 @@ struct AudioReader::State {
     std::size_t pending_offset = 0;  // in floats
     bool flushed = false;
     bool finished = false;
+    std::uint64_t position = 0;  // frame index of the next frame read() returns
+    std::optional<std::uint64_t> align_to;  // after a container seek: the frame to resume at
 
     ~State() { av_channel_layout_uninit(&layout); }
 
@@ -156,17 +159,46 @@ struct AudioReader::State {
         return {};
     }
 
+    // After a container seek: false drops a decoded frame that ends before the target; otherwise
+    // `skip` is how many of its frames precede the target, and the position is set.
+    bool align(const AVFrame& decoded, std::size_t& skip)
+    {
+        const std::uint64_t target = *align_to;
+        const AVStream* st = format->streams[stream];
+        if (decoded.best_effort_timestamp == AV_NOPTS_VALUE) {
+            position = target;
+            align_to.reset();
+            return true;
+        }
+        const std::int64_t start = st->start_time == AV_NOPTS_VALUE ? 0 : st->start_time;
+        const std::int64_t at = av_rescale_q(decoded.best_effort_timestamp - start, st->time_base,
+            AVRational { 1, static_cast<int>(sample_rate) });
+        if (at + decoded.nb_samples <= static_cast<std::int64_t>(target)) {
+            return false;
+        }
+        skip = at < static_cast<std::int64_t>(target) ? static_cast<std::size_t>(static_cast<std::int64_t>(target) - at) : 0;
+        position = static_cast<std::uint64_t>(std::max<std::int64_t>(at, static_cast<std::int64_t>(target)));
+        align_to.reset();
+        return true;
+    }
+
     // Decodes until more frames are pending or the stream ends.
     Result<void> decode_more()
     {
         while (!finished) {
             int status = avcodec_receive_frame(codec.get(), frame.get());
             if (status == 0) {
+                std::size_t skip = 0;
+                if (align_to && !align(*frame, skip)) {
+                    av_frame_unref(frame.get());
+                    continue;
+                }
                 auto appended = append(*frame);
                 av_frame_unref(frame.get());
                 if (!appended) {
                     return appended;
                 }
+                pending_offset = std::min(pending.size(), pending_offset + skip * channels);
                 if (pending.size() > pending_offset) {
                     return {};
                 }
@@ -310,7 +342,47 @@ Result<std::size_t> AudioReader::read(float* interleaved, std::size_t frames)
         s.pending_offset += take * s.channels;
         done += take;
     }
+    s.position += done;
     return done;
+}
+
+std::uint64_t AudioReader::position() const noexcept { return state_->align_to.value_or(state_->position); }
+
+Result<void> AudioReader::seek(std::uint64_t frame)
+{
+    if (frame == 0) {
+        return rewind();
+    }
+    State& s = *state_;
+    const AVStream* st = s.format->streams[s.stream];
+    std::int64_t timestamp = av_rescale_q(static_cast<std::int64_t>(frame), AVRational { 1, static_cast<int>(s.sample_rate) }, st->time_base);
+    if (st->start_time != AV_NOPTS_VALUE) {
+        timestamp += st->start_time;
+    }
+    if (av_seek_frame(s.format.get(), s.stream, timestamp, AVSEEK_FLAG_BACKWARD) >= 0) {
+        avcodec_flush_buffers(s.codec.get());
+        s.pending.clear();
+        s.pending_offset = 0;
+        s.flushed = false;
+        s.finished = false;
+        s.align_to = frame;
+        return {};
+    }
+    // No seekable index: decode from the start and discard up to the frame.
+    if (auto rewound = rewind(); !rewound) {
+        return rewound;
+    }
+    std::vector<float> scratch(std::size_t { 8192 } * state_->channels);
+    while (state_->position < frame) {
+        const auto count = read(scratch.data(), static_cast<std::size_t>(std::min<std::uint64_t>(8192, frame - state_->position)));
+        if (!count) {
+            return fail(count.error());
+        }
+        if (*count == 0) {
+            break;
+        }
+    }
+    return {};
 }
 
 Result<void> AudioReader::rewind()

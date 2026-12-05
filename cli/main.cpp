@@ -1,6 +1,7 @@
 #include <audiostretch/job.hpp>
 #include <audiostretch/media.hpp>
 #include <audiostretch/render.hpp>
+#include <audiostretch/tempo.hpp>
 #include <audiostretch/transform.hpp>
 #include <audiostretch/version.hpp>
 
@@ -41,6 +42,7 @@ constexpr std::string_view usage = R"(Usage:
   audio-stretch-cli --input <audio> --output <file.wav|file.flac> [options]
   audio-stretch-cli --job <job-or-receipt.json|-> [--input <audio>] [--output <file>] [--overwrite]
   audio-stretch-cli --probe <audio>
+  audio-stretch-cli --detect-tempo <audio>
   audio-stretch-cli --version
 
 Time (choose one; default is unchanged):
@@ -62,6 +64,10 @@ Processing:
   --clamp                    Clamp clipping instead of restarting at reduced gain
   --debug <0-3>              Rubber Band diagnostics; 3 needs --diagnostic-ticks
   --diagnostic-ticks         Allow audible debug ticks at level 3
+
+Steady tempo:
+  --steady-tempo             Detect the beat and move it onto an even grid at the
+                             average tempo; the time option still sets the speed
 
 Maps (two columns: source position, then target, semitone shift or frequency ratio):
   --timemap <file>  --pitchmap <file>  --freqmap <file>
@@ -133,10 +139,10 @@ int exit_code(const std::string& error)
 
 int run(int argc, wchar_t* argv[])
 {
-    static constexpr std::array<std::string_view, 18> valued { "--input", "--output", "--job", "--probe", "--tempo-change", "--tempo-speed",
+    static constexpr std::array<std::string_view, 19> valued { "--input", "--output", "--job", "--probe", "--detect-tempo", "--tempo-change", "--tempo-speed",
         "--bpm", "--time", "--duration", "--pitch", "--cents", "--frequency", "--debug", "--timemap", "--pitchmap", "--freqmap",
         "--encoding", "--receipt" };
-    static constexpr std::array<std::string_view, 13> switches { "--formant", "--realtime", "--draft", "--pitch-hq", "--centre-focus",
+    static constexpr std::array<std::string_view, 14> switches { "--formant", "--realtime", "--draft", "--pitch-hq", "--centre-focus", "--steady-tempo",
         "--clamp", "--diagnostic-ticks", "--map-seconds", "--overwrite", "--plan", "--quiet", "--version", "--help" };
 
     Options options;
@@ -173,6 +179,22 @@ int run(int argc, wchar_t* argv[])
             return failure(info.error(), exit_code(info.error()));
         }
         std::print("{}", info_json(*info));
+        return 0;
+    }
+
+    if (const auto detected = options.value("--detect-tempo")) {
+        const auto analysis = analyze_tempo(path_of(*detected), interrupt.get_token());
+        if (!analysis) {
+            return failure(analysis.error(), exit_code(analysis.error()));
+        }
+        std::string beats;
+        for (const double frame : analysis->beats) {
+            beats += std::format("{}{:.4f}", beats.empty() ? "" : ", ", frame / analysis->sample_rate);
+        }
+        std::print("{{\n  \"reliable\": {},\n  \"bpm\": {:.3f},\n  \"slowest_bpm\": {:.3f},\n  \"fastest_bpm\": {:.3f},\n"
+                   "  \"drift_seconds\": {:.4f},\n  \"alignment\": {:.3f},\n  \"summary\": \"{}\",\n  \"beat_seconds\": [{}]\n}}\n",
+            analysis->reliable, analysis->bpm, analysis->slowest_bpm, analysis->fastest_bpm, analysis->drift, analysis->alignment,
+            analysis->summary, beats);
         return 0;
     }
 
@@ -302,6 +324,32 @@ int run(int argc, wchar_t* argv[])
         }
     }
     request.overwrite = options.has("--overwrite");
+
+    // Steady tempo: from the switch, or from a job that asks for it without carrying its map.
+    if (options.has("--steady-tempo") || (request.transform.steady_tempo && request.maps.time_points.empty())) {
+        if (options.has("--timemap")) {
+            return failure("--steady-tempo makes its own time map; leave out --timemap.", 2);
+        }
+        auto source = request.source_info ? Result<AudioInfo>(*request.source_info) : probe(request.input, interrupt.get_token());
+        if (!source) {
+            return failure(source.error(), exit_code(source.error()));
+        }
+        const auto analysis = analyze_tempo(request.input, interrupt.get_token());
+        if (!analysis) {
+            return failure(analysis.error(), exit_code(analysis.error()));
+        }
+        if (!quiet) {
+            std::println(stderr, "Tempo: {}", analysis->summary);
+        }
+        const bool wanted_realtime = request.transform.realtime;
+        if (auto applied = apply_steady_tempo(request, *source, *analysis); !applied) {
+            return failure(applied.error());
+        }
+        if (wanted_realtime && !quiet) {
+            std::println(stderr, "Steady tempo renders with the offline engine; --realtime does not apply.");
+        }
+        request.source_info = *source;
+    }
 
     if (options.has("--plan")) {
         auto source = request.source_info ? Result<AudioInfo>(*request.source_info) : probe(request.input, interrupt.get_token());

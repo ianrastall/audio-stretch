@@ -2,11 +2,11 @@
 
 | Target | Links | Responsibility |
 | --- | --- | --- |
-| `core` | Standard library, FFmpeg, Rubber Band, nlohmann/json | Model, plans and maps, decoding and encoding, rendering, jobs and receipts |
+| `core` | Standard library, FFmpeg, Rubber Band, nlohmann/json | Model, plans and maps, decoding and encoding, rendering, beat detection, the preview stream, jobs and receipts |
 | `core_c` | `core` | Versioned C ABI (`audiostretch_c.dll`) for consumers outside this repository |
-| `cli` | `core` | `audio-stretch-cli`: probe, plan, render and replay jobs |
-| `services` | `core`, Qt Core, miniaudio | `Player`: WASAPI playback fed by the core's decoder |
-| `viewmodels` | `core`, `services`, Qt Core and Gui | `MainViewModel` and `MapsViewModel` |
+| `cli` | `core` | `audio-stretch-cli`: probe, detect the tempo, plan, render and replay jobs |
+| `services` | `core`, Qt Core, miniaudio | `Player`: WASAPI playback of files and live previews, fed by the core's preview stream |
+| `viewmodels` | `core`, `services`, Qt Core and Gui | `MainViewModel` and the reference text |
 | `app` | `viewmodels`, `titania::ui`, `titania::ui_docking`, Qt Widgets | `AudioStretch.exe` |
 
 The AppUserModelID is `Jupiter.AudioStretch` and the setup AppId is `EA049E32-11ED-4EFA-B053-242223FC0D3E`, both kept from the Jupiter releases. Settings live under `HKCU\Software\Titania\AudioStretch`. On first start the app copies selected values from `%LOCALAPPDATA%\Jupiter\AudioStretch\settings.json` and then never reads that file again.
@@ -23,14 +23,23 @@ The AppUserModelID is `Jupiter.AudioStretch` and the setup AppId is `EA049E32-11
   - The same option flags.
 
   The render writes to a `.audiostretch-XXXXXXXX` folder beside the output. It validates the output duration and checks that the source and destination are unchanged. It then publishes with `MoveFileExW`, replacing an existing file only when the request allows it. The result is a receipt (schema 2) holding the request, the plan, the source identity and the library versions.
-- `job`: the Jupiter job and receipt JSON schema (snake_case keys, enums as numbers), PowerShell-quoted CLI commands, and replay scripts. Opening a job never enables overwrite.
+- `job`: the Jupiter job and receipt JSON schema (snake_case keys, enums as numbers), PowerShell-quoted CLI commands, and replay scripts. Opening a job never enables overwrite. `transform.steady_tempo` records that the time map was made from the beat.
+- `tempo`: beat tracking after Ellis (2007):
+  - An onset envelope from log-band spectral flux (40 bands, 30 Hz to 11 kHz, hops of about 5 ms).
+  - A tempo from its autocorrelation, weighted towards 120 BPM.
+  - Beats by dynamic programming, refined to sub-hop positions.
+
+  The beats are smoothed over two bars by a local line fit. The result is reliable when at least 16 beats are regular, periodic and within a tempo range of 1.35. `steady_tempo_map` moves the smoothed beats onto an even grid at the average tempo, scaled by the plan's time ratio, with the first and last beat fixed. So the intro, the ending and the duration are unchanged.
+- `stream`: `StretchStream` stretches a source as it is read, with the R3 real-time engine, for previews. It follows a list of segments (time and frequency ratio from a source frame on) made from the plan, so time and pitch maps are heard too. Ratios and formants change in place. Switching to the original, or changing the window, pitch quality or channel handling, restarts at the current position with a 10 ms fade-in. Sources above 48 kHz are converted to 44.1 or 48 kHz first, which keeps a 192 kHz preview about nine times faster than real time.
 
 ## View models and app
 
-`MainViewModel` keeps each field's typed text and recomputes the plan through the core after every change. Probing, rendering and file writes run on `std::jthread`s and report back through queued calls. Render progress and log lines are coalesced into one queued update. The window has three panes:
+`MainViewModel` keeps each field's typed text and recomputes the plan through the core after every change. Probing, beat detection, rendering and file writes run on `std::jthread`s and report back through queued calls. After the probe, the beat is found. A reliable beat fills in the source BPM. With **Even out tempo drift** on, every plan carries the steady-tempo map. A playing preview receives the new plan's segments after each change.
 
-- **Transform** (centre): source, time, pitch, maps, processing and output.
-- **Plan**: summary, warnings and the equivalent CLI command.
+`Player` runs a producer thread at above-normal priority that keeps 200 ms of audio in a ring buffer ahead of the device callback. It records which source position each buffered frame came from, so the position it reports is the one being heard. A seek or a restart asks the callback to fade the next 5 ms out and drop the rest of the buffer, and then continues from the heard position. Playback stays silent until 60 ms are buffered, and any later shortfall is counted as a dropout. Tests use miniaudio's null device, which consumes audio at the same pace without sound. Render progress and log lines are coalesced into one queued update. The window has three panes:
+
+- **Transform** (centre): source, preview, time (with the beat and **Even out tempo drift**), pitch, processing and output.
+- **Plan**: summary, warnings, maps brought by a render job, and the equivalent CLI command.
 - **Log**: Rubber Band messages and render results.
 
 Plan and Log can be closed and reopened from View.
@@ -40,10 +49,10 @@ Plan and Log can be closed and reopened from View.
 | Test | Covers |
 | --- | --- |
 | `core.version` | The Qt-free core |
-| `core.transform` | Conversions, map validation and import, job round-trips and legacy jobs |
-| `core.audio` | Constant and mapped renders, formant envelope, clipping, debug level 3 consent, receipt replay, formats, Unicode paths, overwrite and alias protection, cancellation |
+| `core.transform` | Conversions, map validation and import, job round-trips and legacy jobs, preview segments |
+| `core.audio` | Constant and mapped renders, formant envelope, clipping, debug level 3 consent, receipt replay, formats, Unicode paths, overwrite and alias protection, cancellation, beat detection on steady, drifting, noisy and silent signals, steady-tempo renders, reader seeking, the preview stream at 44.1 and 96 kHz |
 | `c_abi.session` | Probe, plan, render, cancel and overwrite through the C ABI from a C caller |
 | `cli.version` | The CLI reports the project version |
-| `viewmodels.main` | Field errors, conversions, maps, render, jobs and receipts, Jupiter settings import, the reference text |
-| `app.smoke` | The window, panes, menus, maps editor, reference and Settings, offscreen |
+| `services.player` | Playback to the end, seeking, switching between original and stretched at the heard position, live speed changes, dropouts and open failures, on the null device |
+| `app.smoke` | The window, panes, menus, preview controls, reference and Settings, offscreen |
 | `style.check` | `app`, `viewmodels` and `services` follow the Titania style rules |

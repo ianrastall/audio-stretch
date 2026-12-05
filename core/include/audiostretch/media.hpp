@@ -30,6 +30,11 @@ public:
     [[nodiscard]] Result<std::size_t> read(float* interleaved, std::size_t frames);
     // Returns to the first frame.
     [[nodiscard]] Result<void> rewind();
+    // Continues reading at `frame`. Frame 0 reopens the file, so it is exact. Other positions seek
+    // the container and decode up to the frame; containers without timestamps decode from the start.
+    [[nodiscard]] Result<void> seek(std::uint64_t frame);
+    // The frame the next read() returns first.
+    [[nodiscard]] std::uint64_t position() const noexcept;
 
 private:
     struct State;

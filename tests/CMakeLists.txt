@@ -1,4 +1,4 @@
-add_executable(core_tests core/version_test.cpp core/transform_test.cpp core/render_test.cpp)
+add_executable(core_tests core/version_test.cpp core/transform_test.cpp core/render_test.cpp core/tempo_test.cpp)
 target_link_libraries(core_tests PRIVATE core Catch2::Catch2WithMain)
 titania_set_warnings(core_tests)
 add_test(NAME core.version COMMAND core_tests "core publishes the release version")
@@ -17,6 +17,12 @@ add_test(NAME cli.version COMMAND cli --version)
 set_tests_properties(cli.version PROPERTIES PASS_REGULAR_EXPRESSION "^audio-stretch-cli ${PROJECT_VERSION}")
 
 if(TITANIA_BUILD_GUI)
+    add_executable(services_tests services/player_test.cpp)
+    target_link_libraries(services_tests PRIVATE services core Catch2::Catch2WithMain)
+    titania_set_warnings(services_tests)
+    add_test(NAME services.player COMMAND services_tests)
+    titania_qt_test_environment(services.player)
+
     add_executable(viewmodel_tests viewmodels/main_view_model_test.cpp)
     target_link_libraries(viewmodel_tests PRIVATE viewmodels core Catch2::Catch2)
     titania_set_warnings(viewmodel_tests)

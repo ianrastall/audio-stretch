@@ -1,6 +1,8 @@
 #pragma once
 
 #include <audiostretch/model.hpp>
+#include <audiostretch/stream.hpp>
+#include <audiostretch/tempo.hpp>
 
 #include <QObject>
 #include <QString>
@@ -23,7 +25,9 @@ class MainViewModel final : public QObject {
 public:
     enum class SourceState { empty, checking, ready, failed };
     enum class JobState { idle, running, cancelling, completed, cancelled, failed };
-    enum class Playing { none, source, output };
+    enum class TempoState { none, detecting, ready, failed };
+    // What is playing: the source unchanged or stretched with the current settings, or the last output.
+    enum class Playing { none, original, stretched, output };
 
     explicit MainViewModel(QObject* parent = nullptr);
     ~MainViewModel() override;
@@ -87,7 +91,19 @@ public:
     void setOutputPath(const QString& path);
     [[nodiscard]] QString lastFolder() const { return lastFolder_; }
 
-    // Maps
+    // Tempo: the beat is found after the source is checked. Evening out the tempo builds a time map
+    // that moves the beat onto an even grid. It needs a steady beat, and renders with the offline
+    // engine whatever the real-time setting says.
+    [[nodiscard]] TempoState tempoState() const { return tempoState_; }
+    [[nodiscard]] const std::optional<TempoAnalysis>& tempo() const { return tempo_; }
+    [[nodiscard]] QString tempoSummary() const;
+    [[nodiscard]] bool steadyTempo() const { return steadyTempo_; }
+    void setSteadyTempo(bool on);
+    [[nodiscard]] bool steadyTempoAvailable() const;
+    // Why evening out the tempo does not apply, or empty when it does.
+    [[nodiscard]] QString steadyTempoNote() const;
+
+    // Maps that came with an opened render job. They are kept and rendered as they are.
     [[nodiscard]] const Maps& maps() const { return maps_; }
     [[nodiscard]] bool hasMaps() const { return !maps_.empty(); }
     void setMaps(const Maps& maps);
@@ -125,12 +141,24 @@ public:
     void saveReplayScript(const QString& path);
     void openJob(const QString& path);
 
-    // Playback
-    void playSource();
+    // Playback. Previews play the source through the real-time engine and follow every change to the
+    // settings while they play; the comparison switches between the original and the stretched sound
+    // at the same point of the source.
+    [[nodiscard]] bool canPreview() const;
+    void previewStretched();
+    void previewOriginal();
+    void toggleComparison();
     void playOutput();
     void stopPlayback();
+    // Moves playback, or the point the next preview starts from, to `seconds` of the playing timeline:
+    // the source for previews, the output when it plays.
+    void seekPlayback(double seconds);
     [[nodiscard]] Playing playing() const { return playing_; }
+    [[nodiscard]] double playbackPosition() const { return playbackPosition_; }
+    [[nodiscard]] double playbackDuration() const;
     [[nodiscard]] QString playbackText() const { return playbackText_; }
+    // Settings for the preview stream: the current plan, or the source unchanged.
+    [[nodiscard]] std::optional<StreamSettings> previewSettings(bool original) const;
 
     // Settings
     void loadSettings();
@@ -148,6 +176,7 @@ signals:
     void jobChanged();
     void logChanged();
     void playbackChanged();
+    void tempoChanged();
     void artifactFinished(const QString& message, bool failed);
 
 private:
@@ -159,6 +188,10 @@ private:
     void suggestOutput();
     [[nodiscard]] std::optional<double> parsedTime(QString* error) const;
     void writeArtifact(const QString& path, std::string text, const QString& done);
+    [[nodiscard]] std::optional<RenderRequest> buildRequest(QString* steadyError) const;
+    void analyzeTempo(std::uint64_t generation);
+    void startPreview(bool original);
+    void updatePlaybackText();
 
     QString status_;
     QString sourcePath_;
@@ -185,6 +218,11 @@ private:
     bool outputSuggested_ = true;
     QString lastFolder_;
 
+    TempoState tempoState_ = TempoState::none;
+    std::optional<TempoAnalysis> tempo_;
+    QString tempoError_;
+    bool steadyTempo_ = false;
+
     Maps maps_;
     std::optional<RenderPlan> plan_;
     QString planError_;
@@ -207,8 +245,14 @@ private:
     Player* player_ = nullptr;
     Playing playing_ = Playing::none;
     QString playbackText_;
+    double playbackPosition_ = 0;
+    bool positionInOutput_ = false;  // the position is in the output's timeline
+    bool stopping_ = false;
+    int underruns_ = 0;
+    double lastOutputDuration_ = 0;
 
     std::jthread source_;
+    std::jthread tempoWorker_;
     std::jthread render_;
     std::jthread io_;
 };

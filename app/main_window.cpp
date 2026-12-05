@@ -1,10 +1,9 @@
 #include "main_window.hpp"
 
-#include "maps_dialog.hpp"
 #include "widgets.hpp"
 
 #include <audiostretch/main_view_model.hpp>
-#include <audiostretch/maps_view_model.hpp>
+#include <audiostretch/reference.hpp>
 
 #include <titania/application.hpp>
 #include <titania/docking.hpp>
@@ -40,6 +39,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
+#include <QSlider>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QStatusBar>
@@ -117,6 +117,21 @@ void showFieldError(QLabel* caption, const QString& error, std::initializer_list
     }
 }
 
+// m:ss, or h:mm:ss from an hour.
+QString clockText(double seconds)
+{
+    const auto total = static_cast<long long>(std::max(0.0, seconds));
+    if (total >= 3600) {
+        return QStringLiteral("%1:%2:%3").arg(total / 3600).arg(total / 60 % 60, 2, 10, QLatin1Char('0')).arg(total % 60, 2, 10, QLatin1Char('0'));
+    }
+    return QStringLiteral("%1:%2").arg(total / 60).arg(total % 60, 2, 10, QLatin1Char('0'));
+}
+
+int milliseconds(double seconds)
+{
+    return static_cast<int>(std::clamp(seconds * 1000, 0.0, 2.0e9));
+}
+
 bool confirm(QWidget* parent, const QString& title, const QString& text, const QString& action)
 {
     QMessageBox box(QMessageBox::Question, title, text, QMessageBox::NoButton, parent);
@@ -157,6 +172,7 @@ audiostretch::ui::MainWindow::MainWindow(MainViewModel& viewModel, QWidget* pare
     connect(&viewModel_, &MainViewModel::transformChanged, this, &MainWindow::refreshTransform);
     connect(&viewModel_, &MainViewModel::outputChanged, this, &MainWindow::refreshOutput);
     connect(&viewModel_, &MainViewModel::mapsChanged, this, &MainWindow::refreshMaps);
+    connect(&viewModel_, &MainViewModel::tempoChanged, this, &MainWindow::refreshTempo);
     connect(&viewModel_, &MainViewModel::planChanged, this, &MainWindow::refreshPlan);
     connect(&viewModel_, &MainViewModel::jobChanged, this, &MainWindow::refreshJob);
     connect(&viewModel_, &MainViewModel::playbackChanged, this, &MainWindow::refreshPlayback);
@@ -176,6 +192,7 @@ audiostretch::ui::MainWindow::MainWindow(MainViewModel& viewModel, QWidget* pare
     refreshTransform();
     refreshOutput();
     refreshMaps();
+    refreshTempo();
     refreshPlan();
     refreshJob();
     refreshPlayback();
@@ -218,6 +235,52 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     column->addWidget(source);
     connect(open, &QPushButton::clicked, this, &MainWindow::openAudio);
 
+    // Preview
+    auto* preview = new QGroupBox(QStringLiteral("Preview"), content);
+    auto* previewLayout = new QVBoxLayout(preview);
+    previewLayout->setContentsMargins(12, 12, 12, 12);
+    previewLayout->setSpacing(8);
+    auto* transport = new QHBoxLayout;
+    transport->setSpacing(8);
+    previewButton_ = new QPushButton(titania::fluentIcon(titania::glyph::play), QStringLiteral("Stretched"), preview);
+    originalButton_ = new QPushButton(titania::fluentIcon(titania::glyph::play), QStringLiteral("Original"), preview);
+    stopButton_ = new QPushButton(titania::fluentIcon(titania::glyph::stop), QStringLiteral("Stop"), preview);
+    previewButton_->setToolTip(QStringLiteral("Play the source with the settings below (Ctrl+P)"));
+    originalButton_->setToolTip(QStringLiteral("Play the source unchanged (Ctrl+Shift+P)"));
+    stopButton_->setToolTip(QStringLiteral("Stop playback (Ctrl+.)"));
+    for (QPushButton* button : {previewButton_, originalButton_, stopButton_}) {
+        button->setAutoDefault(false);
+        transport->addWidget(button);
+    }
+    previewButton_->setCheckable(true);
+    originalButton_->setCheckable(true);
+    position_ = new QSlider(Qt::Horizontal, preview);
+    position_->setSingleStep(1000);
+    position_->setPageStep(5000);
+    position_->setToolTip(QStringLiteral("Position in the source"));
+    positionText_ = new QLabel(preview);
+    transport->addWidget(position_, 1);
+    transport->addWidget(positionText_);
+    previewLayout->addLayout(transport);
+    auto* previewHelp = textLabel(preview);
+    previewHelp->setText(QStringLiteral("Changes to the settings are heard while the preview plays. Switching between Stretched and "
+                                        "Original (Ctrl+B) keeps the place in the source."));
+    previewLayout->addWidget(previewHelp);
+    column->addWidget(preview);
+
+    connect(previewButton_, &QPushButton::clicked, &viewModel_, &MainViewModel::previewStretched);
+    connect(originalButton_, &QPushButton::clicked, &viewModel_, &MainViewModel::previewOriginal);
+    connect(stopButton_, &QPushButton::clicked, &viewModel_, &MainViewModel::stopPlayback);
+    connect(position_, &QSlider::valueChanged, this, [this](int value) {
+        if (!updatingPosition_ && !position_->isSliderDown()) {
+            viewModel_.seekPlayback(value / 1000.0);
+        }
+    });
+    connect(position_, &QSlider::sliderReleased, this, [this] { viewModel_.seekPlayback(position_->value() / 1000.0); });
+    connect(position_, &QSlider::sliderMoved, this, [this](int value) {
+        positionText_->setText(QStringLiteral("%1 / %2").arg(clockText(value / 1000.0), clockText(viewModel_.playbackDuration())));
+    });
+
     // Time
     auto* time = new QGroupBox(QStringLiteral("Time"), content);
     auto* timeForm = formLayout(time);
@@ -239,7 +302,16 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     timeForm->addRow(targetBpmLabel_, targetBpm_);
     timeError_ = errorCaption(time);
     timeForm->addRow(QString(), timeError_);
+    tempoSummary_ = textLabel(time);
+    timeForm->addRow(QStringLiteral("Beat"), tempoSummary_);
+    steadyTempo_ = new QCheckBox(QStringLiteral("Even out tempo drift"), time);
+    steadyTempo_->setToolTip(QStringLiteral("Moves each beat onto an even grid at the average tempo. The start, the end and the length stay "
+                                            "as the time setting makes them."));
+    timeForm->addRow(QString(), steadyTempo_);
+    steadyNote_ = textLabel(time);
+    timeForm->addRow(QString(), steadyNote_);
     column->addWidget(time);
+    connect(steadyTempo_, &QCheckBox::toggled, &viewModel_, &MainViewModel::setSteadyTempo);
 
     connect(timeMode_, &QComboBox::currentIndexChanged, this, [this] {
         viewModel_.setTimeMode(static_cast<TimeMode>(timeMode_->currentData().toInt()));
@@ -276,22 +348,6 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     connect(pitchValue_, &QLineEdit::editingFinished, this, &MainWindow::refreshTransform);
     connect(formants_, &QCheckBox::toggled, &viewModel_, &MainViewModel::setPreserveFormants);
 
-    // Maps
-    auto* maps = new QGroupBox(QStringLiteral("Maps"), content);
-    auto* mapsLayout = new QHBoxLayout(maps);
-    mapsLayout->setContentsMargins(12, 12, 12, 12);
-    mapsLayout->setSpacing(8);
-    mapsSummary_ = textLabel(maps);
-    editMapsButton_ = new QPushButton(QStringLiteral("Edit maps…"), maps);
-    clearMapsButton_ = new QPushButton(QStringLiteral("Clear maps…"), maps);
-    editMapsButton_->setAutoDefault(false);
-    clearMapsButton_->setAutoDefault(false);
-    mapsLayout->addWidget(mapsSummary_, 1);
-    mapsLayout->addWidget(editMapsButton_);
-    mapsLayout->addWidget(clearMapsButton_);
-    column->addWidget(maps);
-    connect(editMapsButton_, &QPushButton::clicked, this, &MainWindow::editMaps);
-    connect(clearMapsButton_, &QPushButton::clicked, this, &MainWindow::clearMaps);
 
     // Processing
     auto* processing = new QGroupBox(QStringLiteral("Processing"), content);
@@ -386,6 +442,8 @@ QWidget* audiostretch::ui::MainWindow::buildPlanPane()
     layout->addWidget(planSummary_);
     layout->addWidget(planDuration_);
     layout->addWidget(planWarnings_);
+    jobMaps_ = textLabel(pane);
+    layout->addWidget(jobMaps_);
     layout->addWidget(planError_);
     layout->addSpacing(8);
     layout->addWidget(new QLabel(QStringLiteral("Equivalent command"), pane));
@@ -443,20 +501,25 @@ void audiostretch::ui::MainWindow::buildMenus()
     }
 
     QMenu* audio = menuBar()->addMenu(QStringLiteral("&Audio"));
-    playSource_ = audio->addAction(titania::fluentIcon(titania::glyph::play), QStringLiteral("Play &source"));
-    playOutput_ = audio->addAction(titania::fluentIcon(titania::glyph::play), QStringLiteral("Play &output"));
+    previewStretched_ = audio->addAction(titania::fluentIcon(titania::glyph::play), QStringLiteral("&Preview stretched"));
+    previewStretched_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_P));
+    previewOriginal_ = audio->addAction(QStringLiteral("Preview &original"));
+    previewOriginal_->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_P));
+    compare_ = audio->addAction(QStringLiteral("&Switch between original and stretched"));
+    compare_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_B));
+    playOutput_ = audio->addAction(QStringLiteral("Play o&utput"));
     stopPlayback_ = audio->addAction(titania::fluentIcon(titania::glyph::stop), QStringLiteral("S&top playback"));
+    stopPlayback_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Period));
     audio->addSeparator();
-    editMaps_ = audio->addAction(QStringLiteral("Edit &maps…"));
-    editMaps_->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_M));
-    clearMaps_ = audio->addAction(QStringLiteral("&Clear maps…"));
+    clearMaps_ = audio->addAction(QStringLiteral("&Clear job maps…"));
     audio->addSeparator();
     cancelRender_ = audio->addAction(titania::fluentIcon(titania::glyph::cancel), QStringLiteral("Cancel &render"));
 
-    connect(playSource_, &QAction::triggered, &viewModel_, &MainViewModel::playSource);
+    connect(previewStretched_, &QAction::triggered, &viewModel_, &MainViewModel::previewStretched);
+    connect(previewOriginal_, &QAction::triggered, &viewModel_, &MainViewModel::previewOriginal);
+    connect(compare_, &QAction::triggered, &viewModel_, &MainViewModel::toggleComparison);
     connect(playOutput_, &QAction::triggered, &viewModel_, &MainViewModel::playOutput);
     connect(stopPlayback_, &QAction::triggered, &viewModel_, &MainViewModel::stopPlayback);
-    connect(editMaps_, &QAction::triggered, this, &MainWindow::editMaps);
     connect(clearMaps_, &QAction::triggered, this, &MainWindow::clearMaps);
     connect(cancelRender_, &QAction::triggered, &viewModel_, &MainViewModel::cancel);
 
@@ -474,8 +537,7 @@ void audiostretch::ui::MainWindow::buildMenus()
     tools->addAction(openAudio_);
     tools->addAction(exportAudio_);
     tools->addSeparator();
-    tools->addAction(playSource_);
-    tools->addAction(playOutput_);
+    tools->addAction(previewStretched_);
     tools->addAction(stopPlayback_);
 }
 
@@ -506,6 +568,7 @@ void audiostretch::ui::MainWindow::refreshSource()
         sourceProgress_->setValue(static_cast<int>(viewModel_.sourceProgress() * 1000));
     }
     setErrorText(sourceError_, state == State::failed ? viewModel_.sourceError() : QString());
+    refreshPlayback();
     refreshCommands();
 }
 
@@ -580,6 +643,18 @@ void audiostretch::ui::MainWindow::refreshTransform()
     }
     syncChecked(diagnosticTicks_, viewModel_.diagnosticTicks());
     diagnosticTicks_->setEnabled(viewModel_.debugLevel() == 3);
+    refreshTempo();
+}
+
+void audiostretch::ui::MainWindow::refreshTempo()
+{
+    const QString summary = viewModel_.tempoSummary();
+    tempoSummary_->setText(summary.isEmpty() ? QStringLiteral("Found when a source opens.") : summary);
+    syncChecked(steadyTempo_, viewModel_.steadyTempo());
+    steadyTempo_->setEnabled(viewModel_.steadyTempoAvailable() && !viewModel_.busy());
+    const QString note = viewModel_.steadyTempoNote();
+    steadyNote_->setText(note);
+    steadyNote_->setVisible(!note.isEmpty());
 }
 
 void audiostretch::ui::MainWindow::refreshOutput()
@@ -597,7 +672,9 @@ void audiostretch::ui::MainWindow::refreshOutput()
 
 void audiostretch::ui::MainWindow::refreshMaps()
 {
-    mapsSummary_->setText(viewModel_.hasMaps() ? viewModel_.mapsSummary() : QStringLiteral("No maps. The settings above apply to the whole file."));
+    jobMaps_->setText(viewModel_.mapsSummary());
+    jobMaps_->setVisible(viewModel_.hasMaps());
+    refreshTempo();
     refreshCommands();
 }
 
@@ -657,13 +734,30 @@ void audiostretch::ui::MainWindow::refreshJob()
         field->setEnabled(!busy);
     }
     diagnosticTicks_->setEnabled(!busy && viewModel_.debugLevel() == 3);
+    refreshTempo();
     refreshCommands();
 }
 
 void audiostretch::ui::MainWindow::refreshPlayback()
 {
+    using Playing = MainViewModel::Playing;
     playbackStatus_->setText(viewModel_.playbackText());
-    refreshCommands();
+    const double duration = viewModel_.playbackDuration();
+    if (!position_->isSliderDown()) {
+        updatingPosition_ = true;
+        position_->setRange(0, milliseconds(duration));
+        position_->setValue(milliseconds(viewModel_.playbackPosition()));
+        updatingPosition_ = false;
+        positionText_->setText(QStringLiteral("%1 / %2").arg(clockText(viewModel_.playbackPosition()), clockText(duration)));
+    }
+    previewButton_->setChecked(viewModel_.playing() == Playing::stretched);
+    originalButton_->setChecked(viewModel_.playing() == Playing::original);
+    // Position ticks arrive twenty times a second; commands change only with the playing state.
+    const int state = static_cast<int>(viewModel_.playing()) * 2 + (duration > 0 ? 1 : 0);
+    if (state != shownPlayback_) {
+        shownPlayback_ = state;
+        refreshCommands();
+    }
 }
 
 void audiostretch::ui::MainWindow::refreshCommands()
@@ -680,13 +774,17 @@ void audiostretch::ui::MainWindow::refreshCommands()
     exportJob_->setEnabled(viewModel_.request().has_value());
     exportReceipt_->setEnabled(viewModel_.hasReceipt());
     exportScript_->setEnabled(viewModel_.request().has_value());
-    playSource_->setEnabled(ready);
+    const bool playing = viewModel_.playing() != MainViewModel::Playing::none;
+    previewStretched_->setEnabled(viewModel_.canPreview());
+    previewButton_->setEnabled(viewModel_.canPreview());
+    previewOriginal_->setEnabled(ready);
+    originalButton_->setEnabled(ready);
+    compare_->setEnabled(viewModel_.canPreview());
     playOutput_->setEnabled(!viewModel_.lastOutput().isEmpty() && !busy);
-    stopPlayback_->setEnabled(viewModel_.playing() != MainViewModel::Playing::none);
-    editMaps_->setEnabled(ready && !busy);
-    editMapsButton_->setEnabled(ready && !busy);
+    stopPlayback_->setEnabled(playing);
+    stopButton_->setEnabled(playing);
+    position_->setEnabled(viewModel_.playbackDuration() > 0);
     clearMaps_->setEnabled(viewModel_.hasMaps() && !busy);
-    clearMapsButton_->setEnabled(viewModel_.hasMaps() && !busy);
     cancelRender_->setEnabled(viewModel_.jobState() == MainViewModel::JobState::running);
 }
 
@@ -704,8 +802,8 @@ void audiostretch::ui::MainWindow::openSourcePath(const QString& path)
         return;
     }
     if (viewModel_.hasMaps()
-        && !confirm(this, QStringLiteral("Clear the maps and open %1?").arg(QFileInfo(path).fileName()),
-            QStringLiteral("Maps are bound to the current source and are cleared when another source opens."), QStringLiteral("Open"))) {
+        && !confirm(this, QStringLiteral("Clear the job maps and open %1?").arg(QFileInfo(path).fileName()),
+            QStringLiteral("The render job's maps belong to its source and are cleared when another source opens."), QStringLiteral("Open"))) {
         return;
     }
     viewModel_.openSource(path);
@@ -714,8 +812,8 @@ void audiostretch::ui::MainWindow::openSourcePath(const QString& path)
 void audiostretch::ui::MainWindow::openJob()
 {
     if (viewModel_.hasMaps()
-        && !confirm(this, QStringLiteral("Replace the current maps?"),
-            QStringLiteral("Opening a render job replaces the current settings and maps."), QStringLiteral("Open"))) {
+        && !confirm(this, QStringLiteral("Replace the current job maps?"),
+            QStringLiteral("Opening a render job replaces the current settings and job maps."), QStringLiteral("Open"))) {
         return;
     }
     const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Open render job"), viewModel_.lastFolder(), job_filter);
@@ -796,19 +894,11 @@ void audiostretch::ui::MainWindow::exportReplayScript()
     }
 }
 
-void audiostretch::ui::MainWindow::editMaps()
-{
-    if (viewModel_.sourceState() != MainViewModel::SourceState::ready || viewModel_.busy()) {
-        return;
-    }
-    MapsDialog dialog(viewModel_, this);
-    dialog.exec();
-}
-
 void audiostretch::ui::MainWindow::clearMaps()
 {
     if (viewModel_.hasMaps()
-        && confirm(this, QStringLiteral("Clear the maps?"), viewModel_.mapsSummary(), QStringLiteral("Clear"))) {
+        && confirm(this, QStringLiteral("Clear the job maps?"),
+            viewModel_.mapsSummary() + QStringLiteral(" Without them, the settings apply to the whole file."), QStringLiteral("Clear"))) {
         viewModel_.clearMaps();
     }
 }
@@ -901,15 +991,14 @@ bool audiostretch::ui::MainWindow::smokeTest()
     const bool referenceShown = reference && reference->toPlainText().contains(QStringLiteral("--time"));
     reference_->close();
 
-    MapsDialog maps(viewModel_, this);
-    maps.show();
-    const bool mapsShown = maps.isVisible();
-    maps.reject();
+    // Without a source there is nothing to preview or even out.
+    const bool previewIdle = !previewStretched_->isEnabled() && !previewButton_->isEnabled() && !stopButton_->isEnabled()
+        && !position_->isEnabled() && !steadyTempo_->isEnabled() && jobMaps_->isHidden();
 
     timeValue_->setText(QStringLiteral("x"));
     viewModel_.setTimeValue(QStringLiteral("x"));
     const bool errorShown = !viewModel_.timeError().isEmpty() && timeError_->isVisible();
     viewModel_.setTimeValue(QStringLiteral("5"));
     const bool errorCleared = !timeError_->isVisible();
-    return settingsShown && referenceShown && mapsShown && errorShown && errorCleared;
+    return settingsShown && referenceShown && previewIdle && errorShown && errorCleared;
 }

@@ -56,6 +56,8 @@ struct Transform {
     bool clamp = false;  // clamp clipped samples instead of restarting at reduced gain
     std::uint32_t debug = 0;  // Rubber Band debug level 0-3
     bool diagnostic_ticks = false;  // explicit consent for level 3, which adds audible ticks
+    // The time map was made by apply_steady_tempo, which moves the detected beats onto an even grid.
+    bool steady_tempo = false;
 };
 
 struct TimeAnchor {

@@ -7,7 +7,7 @@ add_library(services STATIC
     include/audiostretch/player.hpp
 )
 target_include_directories(services PUBLIC include PRIVATE src "${MINIAUDIO_INCLUDE_DIR}")
-target_link_libraries(services PUBLIC Qt6::Core PRIVATE core)
+target_link_libraries(services PUBLIC Qt6::Core core)
 set_target_properties(services PROPERTIES AUTOMOC ON)
 titania_set_warnings(services)
 # miniaudio is third-party C code compiled as C++; keep its warnings out of the build log.

@@ -76,6 +76,7 @@ Json to_json(const Transform& t)
         { "clamp", t.clamp },
         { "debug", t.debug },
         { "diagnostic_ticks", t.diagnostic_ticks },
+        { "steady_tempo", t.steady_tempo },
     };
 }
 
@@ -190,6 +191,7 @@ Result<RenderRequest> request_from_json(const Json& json)
             transform.clamp = value_or<bool>(t, "clamp", false);
             transform.debug = value_or<std::uint32_t>(t, "debug", 0);
             transform.diagnostic_ticks = value_or<bool>(t, "diagnostic_ticks", false);
+            transform.steady_tempo = value_or<bool>(t, "steady_tempo", false);
             if (static_cast<int>(transform.time_mode) < 0 || static_cast<int>(transform.time_mode) > 4) {
                 return fail("Invalid render request: unknown time mode.");
             }
@@ -360,6 +362,7 @@ std::string cli_command(const RenderRequest& request, const std::filesystem::pat
         command += std::format(" --debug {}", t.debug);
     }
     flag(t.diagnostic_ticks, "--diagnostic-ticks");
+    flag(t.steady_tempo, "--steady-tempo");
     return command;
 }
 

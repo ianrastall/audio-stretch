@@ -23,12 +23,16 @@ add_library(core STATIC
     src/platform.cpp
     src/platform.hpp
     src/render.cpp
+    src/stream.cpp
+    src/tempo.cpp
     src/transform.cpp
     src/version.cpp
     include/audiostretch/job.hpp
     include/audiostretch/media.hpp
     include/audiostretch/model.hpp
     include/audiostretch/render.hpp
+    include/audiostretch/stream.hpp
+    include/audiostretch/tempo.hpp
     include/audiostretch/transform.hpp
     include/audiostretch/version.hpp
 )
