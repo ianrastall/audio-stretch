@@ -15,4 +15,8 @@ namespace audiostretch::ui {
 [[nodiscard]] QLabel* errorCaption(QWidget* parent);
 void setErrorText(QLabel* caption, const QString& text);
 
+// Lets the mouse wheel scroll `page` over its dropdowns, spin boxes and sliders: they take the
+// wheel only after a click or Tab has given them focus.
+void guardWheel(QWidget* page);
+
 }

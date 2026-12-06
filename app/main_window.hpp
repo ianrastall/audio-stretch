@@ -53,8 +53,6 @@ private:
     void refreshSource();
     void refreshTransform();
     void refreshOutput();
-    void refreshMaps();
-    void refreshTempo();
     void refreshPlan();
     void refreshJob();
     void refreshPlayback();
@@ -68,7 +66,6 @@ private:
     void exportJob();
     void exportReceipt();
     void exportReplayScript();
-    void clearMaps();
     void showReference();
     void showSettings();
     [[nodiscard]] QString saveFileName(const QString& title, const QString& name, const QString& filter);
@@ -102,13 +99,10 @@ private:
     QCheckBox* shortWindow_ = nullptr;
     QCheckBox* pitchHq_ = nullptr;
     QCheckBox* clamp_ = nullptr;
+    QCheckBox* normalize_ = nullptr;
     QCheckBox* centreFocus_ = nullptr;
     QSpinBox* debugLevel_ = nullptr;
     QCheckBox* diagnosticTicks_ = nullptr;
-
-    QLabel* tempoSummary_ = nullptr;
-    QCheckBox* steadyTempo_ = nullptr;
-    QLabel* steadyNote_ = nullptr;
 
     QPushButton* previewButton_ = nullptr;
     QPushButton* originalButton_ = nullptr;
@@ -120,6 +114,8 @@ private:
 
     QComboBox* container_ = nullptr;
     QComboBox* encoding_ = nullptr;
+    QCheckBox* cdPreset_ = nullptr;
+    QCheckBox* hiresPreset_ = nullptr;
     QLineEdit* outputPath_ = nullptr;
     QPushButton* browseOutput_ = nullptr;
     QPushButton* exportButton_ = nullptr;
@@ -132,7 +128,6 @@ private:
     QLabel* planDuration_ = nullptr;
     QLabel* planWarnings_ = nullptr;
     QLabel* planError_ = nullptr;
-    QLabel* jobMaps_ = nullptr;
     QPlainTextEdit* command_ = nullptr;
     QPlainTextEdit* log_ = nullptr;
 
@@ -147,7 +142,6 @@ private:
     QAction* compare_ = nullptr;
     QAction* playOutput_ = nullptr;
     QAction* stopPlayback_ = nullptr;
-    QAction* clearMaps_ = nullptr;
     QAction* cancelRender_ = nullptr;
 
     QPointer<titania::SettingsWindow> settings_;

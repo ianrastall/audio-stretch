@@ -1,5 +1,7 @@
 #include <audiostretch/media.hpp>
 
+#include <audiostretch/loudness.hpp>
+
 #include "platform.hpp"
 
 extern "C" {
@@ -640,6 +642,7 @@ Result<AudioInfo> probe(const std::filesystem::path& path, std::stop_token stop,
     info.lossy = reader->lossy();
     const double estimated_frames = reader->estimated_duration() * info.sample_rate;
     std::vector<float> scratch(std::size_t { 16384 } * info.channels);
+    LoudnessMeter meter(info.sample_rate, info.channels);
     std::uint64_t frames = 0;
     while (true) {
         if (stop.stop_requested()) {
@@ -655,6 +658,7 @@ Result<AudioInfo> probe(const std::filesystem::path& path, std::stop_token stop,
             break;
         }
         frames += *count;
+        meter.add(scratch.data(), *count);
         if (frames > max_frame) {
             hash_stop.request_stop();
             return fail("AudioStretch supports 1 to 2,147,483,647 source frames. This source is longer.");
@@ -673,6 +677,8 @@ Result<AudioInfo> probe(const std::filesystem::path& path, std::stop_token stop,
     info.frame_count = frames;
     info.duration = static_cast<double>(frames) / info.sample_rate;
     info.sha256 = std::move(*hash);
+    info.loudness = meter.integrated();
+    info.peak = meter.peak();
     return info;
 }
 

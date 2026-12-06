@@ -1,5 +1,48 @@
 # Handoff
 
+## 6 December 2026 · 0.6.0
+
+Ian reported that 0.5.0 often had to be force-closed, that scrolling the page changed the dropdowns, that the maps were not useful, and that the clipping restart should be avoided. He also asked for fixed 16-bit 44.1 kHz and 24-bit 96 kHz output and for R3 Finer.
+
+- **The "crashes" were hangs.** Windows logged eight `AppHangB1` events for 0.5.0 on 5 December, and no faults. Causes found and removed:
+  - The mouse wheel changed the Rubber Band debug level spin box (and the dropdowns and the position slider) while scrolling the Transform pane. The level was saved. At levels 1 and 2 Rubber Band logs every block, and the window replaced its whole 64 KB log text for each queued update, which kept the GUI thread busy for the whole render.
+  - The window now adds only the new log text (`logAppended`, 5,000-line limit). The debug level is no longer remembered and starts at 0.
+  - `guardWheel`: dropdowns, spin boxes and sliders in the Transform pane take the wheel only after a click or Tab has focused them; otherwise the page scrolls.
+  - `Player` closed sessions on the GUI thread, joining the producer, which could be in a seek, a decode from the start, or the 500 ms flush wait. Sessions now close on a reaper thread, and sessions are told apart by id, not by address.
+  - The view model joined its previous source and beat threads when a new source or job opened. Replaced workers are now asked to stop and kept until they have.
+- **Maps removed from the app.** Beat detection, **Even out tempo drift**, the job-maps text and Clear job maps… are gone. Opening a render job with maps is refused with a pointer to `audio-stretch-cli --job`. The CLI keeps `--timemap`, `--pitchmap`, `--freqmap`, `--steady-tempo` and `--detect-tempo`.
+- **Clipping restart avoided.**
+  - `probe` now measures integrated loudness (BS.1770-4 with EBU R128 gating, new `LoudnessMeter`) and sample peak. Both appear in the source summary, `AudioInfo`, jobs and receipts.
+  - **Bring the source to −16 LUFS before stretching** (`transform.normalize`, CLI `--normalize`) applies that gain to the source before Rubber Band. A gain above 0 dB stops where the source peak would pass −1 dBFS. The plan summary shows the measured loudness and the gain.
+  - **Ignore clipping (--ignore-clipping)** is the old clamp option with a clearer name. In the app, both start on (new settings keys `processing/normalize` and `processing/ignoreClipping`). The core and CLI defaults are unchanged.
+- **Output presets.** **Always save as 16-bit, 44.1 kHz** and **Always save as 24-bit, 96 kHz** are remembered (`output/preset`). They exclude each other and fix the Samples list while on. They set `RenderRequest::output_rate` (CLI `--rate`). A lower rate is converted before the stretch, so Rubber Band runs at the kept rate. A higher rate is converted after it. Both use libswresample with a 64-tap filter.
+- **R3 Finer** was already used for every render and preview (`OptionEngineFiner`). Rubber Band 4.0.0's command-line flag for it is `--fine`; there is no `--finer`.
+- Tests pass in Debug and Release. New cases:
+  - BS.1770 calibration at 44.1, 48 and 96 kHz (−3.01 and −20 LUFS references, silence, short input).
+  - The normalization gain and its peak cap.
+  - A normalized render that previously clipped, with no restart.
+  - Conversion down (96 to 44.1 kHz) and up (44.1 to 96 kHz), checked by pitch and duration.
+  - Player calls returning within 20 ms during rapid play, seek, restart and stop.
+  - Presets, normalization and the refusal of jobs with maps in the view model, and the presets and the wheel guard in the smoke test.
+- 0.6.0 is installed on Ian's machine and was launched from its Start shortcut. `installer	est.ps1` skips machines where AudioStretch is installed, so it was not rerun.
+
+### Performance (0.6.0)
+
+Release, the same i7-10700. Source: "Smells Like Teen Spirit" (`D:ll - Smells Like Teen Spirit.flac`, 285.4 s, 24-bit 96 kHz stereo FLAC, −13.0 LUFS, peak −1.6 dBFS), `--tempo-change 5 --normalize`, one run each:
+
+| Command | Wall time | Result |
+| --- | --- | --- |
+| `--probe` (decode, frame count, SHA-256, loudness) | 2.05 s | |
+| `--encoding 16 --rate 44100`, FLAC | 27.8 s | −2.96 dB source gain, no clipping restart, −16.4 LUFS, 271.776 s |
+| `--encoding 24 --rate 96000`, FLAC (the source rate) | 92.5 s | −2.96 dB source gain, no clipping restart, −16.4 LUFS, 271.776 s |
+
+Converting to 44.1 kHz before stretching makes the 16-bit preset 3.3 times faster than rendering at the source rate.
+
+### Open points
+
+- Octave ambiguity in the CLI's `--detect-tempo` remains.
+- Setup is not code-signed.
+
 ## 5 December 2026 · 0.5.0
 
 Ian asked for two things after the port. The first was a reliable preview of the stretch before exporting, with a comparison against the original. The second was automatic maps, because a person cannot be expected to know what they are.

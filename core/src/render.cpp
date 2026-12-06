@@ -1,5 +1,6 @@
 #include <audiostretch/render.hpp>
 
+#include <audiostretch/loudness.hpp>
 #include <audiostretch/media.hpp>
 #include <audiostretch/transform.hpp>
 #include <audiostretch/version.hpp>
@@ -8,6 +9,12 @@
 #include "platform.hpp"
 
 #include <rubberband/RubberBandStretcher.h>
+
+extern "C" {
+#include <libavutil/channel_layout.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
+}
 
 #include <algorithm>
 #include <chrono>
@@ -190,14 +197,241 @@ private:
     std::vector<float> interleaved_;
 };
 
+struct SwrFreer {
+    void operator()(SwrContext* context) const noexcept { swr_free(&context); }
+};
+using Resampler = std::unique_ptr<SwrContext, SwrFreer>;
+
+Result<Resampler> make_resampler(std::uint32_t channels, std::uint32_t from, std::uint32_t to)
+{
+    AVChannelLayout layout {};
+    av_channel_layout_default(&layout, static_cast<int>(channels));
+    SwrContext* context = nullptr;
+    const int status = swr_alloc_set_opts2(&context, &layout, AV_SAMPLE_FMT_FLT, static_cast<int>(to), &layout, AV_SAMPLE_FMT_FLT,
+        static_cast<int>(from), 0, nullptr);
+    av_channel_layout_uninit(&layout);
+    Resampler resampler(context);
+    if (status < 0 || !context) {
+        return fail("Cannot prepare the sample rate converter.");
+    }
+    // A longer, finer filter than the default, for mastering-grade conversion.
+    av_opt_set_int(context, "filter_size", 64, 0);
+    av_opt_set_int(context, "phase_shift", 12, 0);
+    av_opt_set_int(context, "linear_interp", 0, 0);
+    if (swr_init(context) < 0) {
+        return fail("Cannot prepare the sample rate converter.");
+    }
+    return resampler;
+}
+
+// The source as the stretcher takes it: with the normalization gain applied, and converted to a
+// lower output rate first, so the stretch runs at the rate that is kept. read() fills the request
+// except at the end, and ended() says whether anything is left, so the last block is marked final.
+class Input {
+public:
+    static Result<Input> open(const std::filesystem::path& path, std::uint32_t channels, std::uint32_t source_rate, std::uint32_t rate,
+        float gain)
+    {
+        auto reader = AudioReader::open(path);
+        if (!reader) {
+            return fail(reader.error());
+        }
+        Input input(std::move(*reader), channels, gain);
+        if (rate != source_rate) {
+            auto resampler = make_resampler(channels, source_rate, rate);
+            if (!resampler) {
+                return fail(resampler.error());
+            }
+            input.converter_ = std::move(*resampler);
+        }
+        if (auto filled = input.refill(); !filled) {
+            return fail(filled.error());
+        }
+        return input;
+    }
+
+    [[nodiscard]] bool ended() const noexcept { return done_ && offset_ * channels_ == buffer_.size(); }
+
+    Result<std::size_t> read(float* interleaved, std::size_t frames)
+    {
+        std::size_t done = 0;
+        while (done < frames) {
+            const std::size_t ready = buffer_.size() / channels_ - offset_;
+            if (ready == 0) {
+                if (done_) {
+                    break;
+                }
+                if (auto filled = refill(); !filled) {
+                    return std::unexpected(filled.error());
+                }
+                continue;
+            }
+            const std::size_t take = std::min(ready, frames - done);
+            std::copy_n(buffer_.data() + offset_ * channels_, take * channels_, interleaved + done * channels_);
+            offset_ += take;
+            done += take;
+        }
+        if (buffer_.size() / channels_ == offset_ && !done_) {
+            if (auto filled = refill(); !filled) {
+                return std::unexpected(filled.error());
+            }
+        }
+        return done;
+    }
+
+private:
+    Input(AudioReader reader, std::uint32_t channels, float gain)
+        : reader_(std::move(reader))
+        , channels_(channels)
+        , gain_(gain)
+        , raw_(block_frames * channels)
+    {
+    }
+
+    // Replaces the buffer with the next converted frames, or marks the end.
+    Result<void> refill()
+    {
+        buffer_.clear();
+        offset_ = 0;
+        while (buffer_.empty() && !done_) {
+            std::size_t count = 0;
+            if (!source_done_) {
+                const auto read = reader_.read(raw_.data(), block_frames);
+                if (!read) {
+                    return std::unexpected(read.error());
+                }
+                count = *read;
+                source_done_ = count == 0;
+                if (gain_ != 1.0f) {
+                    for (std::size_t i = 0; i < count * channels_; ++i) {
+                        raw_[i] *= gain_;
+                    }
+                }
+            }
+            if (!converter_) {
+                buffer_.assign(raw_.begin(), raw_.begin() + static_cast<std::ptrdiff_t>(count * channels_));
+                done_ = source_done_;
+                continue;
+            }
+            const int capacity = swr_get_out_samples(converter_.get(), static_cast<int>(count));
+            if (capacity < 0) {
+                return fail("Cannot convert the sample rate.");
+            }
+            buffer_.resize(static_cast<std::size_t>(capacity) * channels_);
+            auto* out = reinterpret_cast<std::uint8_t*>(buffer_.data());
+            const auto* in = reinterpret_cast<const std::uint8_t*>(raw_.data());
+            const int converted = count > 0 ? swr_convert(converter_.get(), &out, capacity, &in, static_cast<int>(count))
+                                            : swr_convert(converter_.get(), &out, capacity, nullptr, 0);
+            if (converted < 0) {
+                return fail("Cannot convert the sample rate.");
+            }
+            buffer_.resize(static_cast<std::size_t>(converted) * channels_);
+            done_ = source_done_ && converted == 0;
+        }
+        return {};
+    }
+
+    AudioReader reader_;
+    std::uint32_t channels_;
+    float gain_;
+    Resampler converter_;
+    std::vector<float> raw_;
+    std::vector<float> buffer_;
+    std::size_t offset_ = 0;  // in frames
+    bool source_done_ = false;
+    bool done_ = false;
+};
+
+// The working output file, converted to a higher output rate after stretching.
+class Output {
+public:
+    static Result<Output> create(const std::filesystem::path& path, Container container, Encoding encoding, std::uint32_t channels,
+        std::uint32_t rate, std::uint32_t output_rate)
+    {
+        auto writer = AudioWriter::create(path, container, encoding, output_rate, channels);
+        if (!writer) {
+            return fail(writer.error());
+        }
+        Output output(std::move(*writer), channels);
+        if (rate != output_rate) {
+            auto resampler = make_resampler(channels, rate, output_rate);
+            if (!resampler) {
+                return fail(resampler.error());
+            }
+            output.converter_ = std::move(*resampler);
+        }
+        return output;
+    }
+
+    Result<void> write(const float* interleaved, std::size_t frames)
+    {
+        if (!converter_) {
+            return writer_.write(interleaved, frames);
+        }
+        return convert(interleaved, frames);
+    }
+
+    Result<void> finish()
+    {
+        if (converter_) {
+            while (true) {
+                const std::size_t before = written_;
+                if (auto drained = convert(nullptr, 0); !drained) {
+                    return drained;
+                }
+                if (written_ == before) {
+                    break;
+                }
+            }
+        }
+        return writer_.finish();
+    }
+
+private:
+    Output(AudioWriter writer, std::uint32_t channels)
+        : writer_(std::move(writer))
+        , channels_(channels)
+    {
+    }
+
+    Result<void> convert(const float* interleaved, std::size_t frames)
+    {
+        const int capacity = swr_get_out_samples(converter_.get(), static_cast<int>(frames));
+        if (capacity < 0) {
+            return fail("Cannot convert the sample rate.");
+        }
+        buffer_.resize(static_cast<std::size_t>(std::max(capacity, 1)) * channels_);
+        auto* out = reinterpret_cast<std::uint8_t*>(buffer_.data());
+        const auto* in = reinterpret_cast<const std::uint8_t*>(interleaved);
+        const int converted = interleaved ? swr_convert(converter_.get(), &out, capacity, &in, static_cast<int>(frames))
+                                          : swr_convert(converter_.get(), &out, capacity, nullptr, 0);
+        if (converted < 0) {
+            return fail("Cannot convert the sample rate.");
+        }
+        written_ += static_cast<std::size_t>(converted);
+        return writer_.write(buffer_.data(), static_cast<std::size_t>(converted));
+    }
+
+    AudioWriter writer_;
+    std::uint32_t channels_;
+    Resampler converter_;
+    std::vector<float> buffer_;
+    std::size_t written_ = 0;
+};
+
 // The rubberband-r3 command-line utility's file loop (Rubber Band 4.0.0 main/main.cpp), reading from
-// FFmpeg and writing to FFmpeg instead of libsndfile.
+// FFmpeg and writing to FFmpeg instead of libsndfile. A lower output rate is reached before the
+// stretch and a higher one after it, so the stretcher never works at a rate above the source's.
 Result<Stretched> stretch(const RenderRequest& request, const AudioInfo& source, const RenderPlan& plan,
     const std::filesystem::path& pending, Container container, std::stop_token stop, Log& log, const RenderCallbacks& callbacks)
 {
     const Transform& t = request.transform;
     const std::uint32_t channels = source.channels;
-    const std::uint64_t frames = source.frame_count;
+    const std::uint32_t output_rate = plan.output_rate != 0 ? plan.output_rate : source.sample_rate;
+    const std::uint32_t rate = std::min(source.sample_rate, output_rate);  // the stretcher's rate
+    const double scale = static_cast<double>(rate) / source.sample_rate;
+    const auto at_rate = [&](std::uint64_t frame) { return static_cast<std::uint64_t>(std::llround(static_cast<double>(frame) * scale)); };
+    const std::uint64_t frames = at_rate(source.frame_count);
 
     RubberBandStretcher::Options options = RubberBandStretcher::OptionEngineFiner;
     options |= plan.realtime ? RubberBandStretcher::OptionProcessRealTime : RubberBandStretcher::OptionProcessOffline;
@@ -218,11 +452,11 @@ Result<Stretched> stretch(const RenderRequest& request, const AudioInfo& source,
 
     std::map<std::size_t, std::size_t> time_map;
     for (const TimeAnchor& point : plan.time_map) {
-        time_map[static_cast<std::size_t>(point.source_frame)] = static_cast<std::size_t>(point.target_frame);
+        time_map[static_cast<std::size_t>(at_rate(point.source_frame))] = static_cast<std::size_t>(at_rate(point.target_frame));
     }
     std::vector<std::pair<std::uint64_t, double>> frequency_map;
     for (const PitchAnchor& point : plan.pitch_map) {
-        frequency_map.emplace_back(point.source_frame, plan.pitch_kind == MapKind::pitch ? std::exp2(point.value / 12.0) : point.value);
+        frequency_map.emplace_back(at_rate(point.source_frame), plan.pitch_kind == MapKind::pitch ? std::exp2(point.value / 12.0) : point.value);
     }
 
     const auto report = [&](std::string_view phase, double fraction) {
@@ -232,22 +466,34 @@ Result<Stretched> stretch(const RenderRequest& request, const AudioInfo& source,
     };
     const auto cancelled = [&] { return fail(std::string(cancelled_message)); };
 
+    if (plan.input_gain != 1) {
+        log.add(std::format("Source gain {:+.2f} dB to reach {:.0f} LUFS (measured {:.2f} LUFS).", plan.input_gain_db, loudness_target,
+            source.loudness));
+    }
+    if (rate != source.sample_rate) {
+        log.add(std::format("Converting {} Hz to {} Hz before stretching.", source.sample_rate, rate));
+    }
+    if (output_rate != rate) {
+        log.add(std::format("Converting {} Hz to {} Hz after stretching.", rate, output_rate));
+    }
+
     auto logger = std::make_shared<StretcherLog>(log);
     Channels buffers(channels);
     Stretched result;
     bool clamp = t.clamp;
+    const auto input_gain = static_cast<float>(plan.input_gain);
     RubberBandStretcher::setDefaultDebugLevel(static_cast<int>(t.debug));
 
     while (true) {
-        auto writer = AudioWriter::create(pending, container, request.encoding, source.sample_rate, channels);
+        auto writer = Output::create(pending, container, request.encoding, channels, rate, output_rate);
         if (!writer) {
             return fail(writer.error());
         }
-        auto reader = AudioReader::open(request.input);
+        auto reader = Input::open(request.input, channels, source.sample_rate, rate, input_gain);
         if (!reader) {
             return fail(reader.error());
         }
-        RubberBandStretcher stretcher(source.sample_rate, channels, logger, options, plan.time_ratio, plan.frequency_ratio);
+        RubberBandStretcher stretcher(rate, channels, logger, options, plan.time_ratio, plan.frequency_ratio);
         stretcher.setExpectedInputDuration(static_cast<std::size_t>(frames));
         stretcher.setMaxProcessSize(block_frames);
 
@@ -264,13 +510,14 @@ Result<Stretched> stretch(const RenderRequest& request, const AudioInfo& source,
                     return fail(count.error());
                 }
                 buffers.deinterleave(*count);
-                final = frame + block_frames >= frames || *count == 0;
+                final = reader->ended();
                 stretcher.study(buffers.planar(), *count, final);
-                frame += block_frames;
+                frame += *count;
                 report("Studying", static_cast<double>(frame) / static_cast<double>(frames));
             }
-            if (auto rewound = reader->rewind(); !rewound) {
-                return fail(rewound.error());
+            reader = Input::open(request.input, channels, source.sample_rate, rate, input_gain);
+            if (!reader) {
+                return fail(reader.error());
             }
         }
 
@@ -296,7 +543,6 @@ Result<Stretched> stretch(const RenderRequest& request, const AudioInfo& source,
         }
 
         report("Processing", 0);
-        std::uint64_t frame = 0;
         bool final = false;
         while (!final) {
             if (stop.stop_requested()) {
@@ -320,7 +566,7 @@ Result<Stretched> stretch(const RenderRequest& request, const AudioInfo& source,
             }
             count_in += *count;
             buffers.deinterleave(*count);
-            final = frame + this_block >= frames || *count == 0;
+            final = reader->ended();
             stretcher.process(buffers.planar(), *count, final);
 
             int available = 0;
@@ -361,7 +607,6 @@ Result<Stretched> stretch(const RenderRequest& request, const AudioInfo& source,
                 result.clipping.push_back(std::move(note));
                 break;
             }
-            frame += *count;
             report("Processing", static_cast<double>(count_in) / static_cast<double>(frames));
         }
         if (reduced) {
@@ -393,8 +638,8 @@ Result<Stretched> stretch(const RenderRequest& request, const AudioInfo& source,
         }
         result.frames_in = count_in;
         result.frames_out = count_out;
-        log.add(std::format("In: {} frames, out: {} frames, ideal output: {} frames.", count_in, count_out,
-            std::llround(static_cast<double>(count_in) * plan.time_ratio)));
+        log.add(std::format("In: {} frames, out: {} frames, ideal output: {} frames, at {} Hz.", count_in, count_out,
+            std::llround(static_cast<double>(count_in) * plan.time_ratio), rate));
         return result;
     }
 }
@@ -500,7 +745,7 @@ Result<RenderOutcome> render(const RenderRequest& request, std::stop_token stop,
     }
     const double expected = resolved->expected_duration;
     const double tolerance = resolved->realtime ? 0.5 + expected * 0.02 : std::max(0.1, expected * 0.0001);
-    if (output->sample_rate != source->sample_rate || output->channels != source->channels || std::fabs(output->duration - expected) > tolerance) {
+    if (output->sample_rate != resolved->output_rate || output->channels != source->channels || std::fabs(output->duration - expected) > tolerance) {
         return fail(std::format("Output validation failed: the result is {:.6f} s at {} Hz with {} channels; the plan expected {:.6f} s. The destination was preserved.",
             output->duration, output->sample_rate, output->channels, expected));
     }

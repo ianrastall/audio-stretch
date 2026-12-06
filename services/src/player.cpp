@@ -48,6 +48,7 @@ void raise_priority()
 
 struct Player::Session {
     Player* owner = nullptr;
+    std::uint64_t id = 0;
     QString path;
     QTimer* clock = nullptr;
     StreamSettings settings;  // as last requested; the GUI thread's copy
@@ -203,7 +204,7 @@ struct Player::Session {
             if (done < frames) {
                 if (s->input_ended.load(std::memory_order_acquire)) {
                     if (ma_pcm_rb_available_read(&s->ring) == 0 && !s->finished.exchange(true)) {
-                        QMetaObject::invokeMethod(s->owner, [owner = s->owner, s] { owner->finish(s); }, Qt::QueuedConnection);
+                        QMetaObject::invokeMethod(s->owner, [owner = s->owner, id = s->id] { owner->finish(id); }, Qt::QueuedConnection);
                     }
                 } else {
                     s->underruns.fetch_add(1, std::memory_order_relaxed);
@@ -218,12 +219,7 @@ struct Player::Session {
     {
         raise_priority();
         const auto report = [this](const QString& message) {
-            QMetaObject::invokeMethod(owner, [owner = owner, self = this, message] {
-                if (owner->session_.get() == self) {
-                    owner->session_.reset();
-                    emit owner->failed(message);
-                }
-            }, Qt::QueuedConnection);
+            QMetaObject::invokeMethod(owner, [owner = owner, id = id, message] { owner->fail(id, message); }, Qt::QueuedConnection);
         };
         auto opened = StretchStream::open(file, std::move(initial));
         if (!opened) {
@@ -270,10 +266,10 @@ struct Player::Session {
             report(QStringLiteral("Cannot start audio playback."));
             return;
         }
-        QMetaObject::invokeMethod(owner, [owner = owner, self = this] {
-            if (owner->session_.get() == self) {
-                self->clock->start();
-                emit owner->started(self->path);
+        QMetaObject::invokeMethod(owner, [owner = owner, id = id] {
+            if (owner->session_ && owner->session_->id == id) {
+                owner->session_->clock->start();
+                emit owner->started(owner->session_->path);
             }
         }, Qt::QueuedConnection);
 
@@ -357,12 +353,50 @@ Player::Player(QObject* parent, Output output)
     : QObject(parent)
     , output_(output)
 {
+    reaper_ = std::thread([this] {
+        std::unique_lock lock(reaperMutex_);
+        while (true) {
+            reaperWake_.wait(lock, [this] { return reaperStop_ || !closing_.empty(); });
+            if (closing_.empty()) {
+                return;
+            }
+            std::unique_ptr<Session> session = std::move(closing_.front());
+            closing_.pop_front();
+            lock.unlock();
+            // Let the fade-out started by retire() play before the device closes.
+            if (session->fading_out.load(std::memory_order_acquire) && session->ready.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            }
+            session.reset();
+            lock.lock();
+        }
+    });
 }
 
 Player::~Player()
 {
-    retiring_.clear();
-    session_.reset();
+    if (session_) {
+        session_->clock->stop();
+        close(std::move(session_));
+    }
+    {
+        const std::scoped_lock lock(reaperMutex_);
+        reaperStop_ = true;
+    }
+    reaperWake_.notify_one();
+    reaper_.join();
+}
+
+void Player::close(std::unique_ptr<Session> session)
+{
+    // The clock belongs to the GUI thread; the rest of the session closes on the reaper.
+    delete std::exchange(session->clock, nullptr);
+    session->producer.request_stop();
+    {
+        const std::scoped_lock lock(reaperMutex_);
+        closing_.push_back(std::move(session));
+    }
+    reaperWake_.notify_one();
 }
 
 bool Player::playing() const noexcept
@@ -401,10 +435,7 @@ void Player::retire()
     raw->clock->stop();
     raw->fade_left = raw->fade_frames;
     raw->fading_out.store(true, std::memory_order_release);
-    retiring_.push_back(std::move(session_));
-    QTimer::singleShot(40, this, [this, raw] {
-        std::erase_if(retiring_, [raw](const std::unique_ptr<Session>& s) { return s.get() == raw; });
-    });
+    close(std::move(session_));
 }
 
 void Player::stop()
@@ -415,10 +446,19 @@ void Player::stop()
     }
 }
 
-void Player::finish(Session* session)
+void Player::finish(std::uint64_t id)
 {
-    if (session_.get() == session) {
+    if (session_ && session_->id == id) {
         stop();
+    }
+}
+
+void Player::fail(std::uint64_t id, const QString& message)
+{
+    if (session_ && session_->id == id) {
+        session_->clock->stop();
+        close(std::move(session_));
+        emit failed(message);
     }
 }
 
@@ -427,6 +467,7 @@ void Player::play(const QString& path, const StreamSettings& settings, double st
     retire();
     auto session = std::make_unique<Session>();
     session->owner = this;
+    session->id = nextId_++;
     session->silent = output_ == Output::silent;
     session->path = path;
     session->settings = settings;

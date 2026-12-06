@@ -2,16 +2,18 @@
 
 #include <audiostretch/model.hpp>
 #include <audiostretch/stream.hpp>
-#include <audiostretch/tempo.hpp>
 
 #include <QObject>
 #include <QString>
 #include <QStringList>
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 namespace audiostretch {
 
@@ -25,7 +27,8 @@ class MainViewModel final : public QObject {
 public:
     enum class SourceState { empty, checking, ready, failed };
     enum class JobState { idle, running, cancelling, completed, cancelled, failed };
-    enum class TempoState { none, detecting, ready, failed };
+    // A fixed output format that every export uses, whatever the source is.
+    enum class OutputPreset { none, cd, hires };  // 16-bit 44.1 kHz, 24-bit 96 kHz
     // What is playing: the source unchanged or stretched with the current settings, or the last output.
     enum class Playing { none, original, stretched, output };
 
@@ -73,8 +76,12 @@ public:
     void setShortWindow(bool on);
     [[nodiscard]] bool pitchHq() const { return transform_.pitch_hq; }
     void setPitchHq(bool on);
+    // Clipped samples are clamped instead of restarting the render at a lower gain (--ignore-clipping).
     [[nodiscard]] bool clamp() const { return transform_.clamp; }
     void setClamp(bool on);
+    // The source is brought to -16 LUFS before stretching.
+    [[nodiscard]] bool normalize() const { return transform_.normalize; }
+    void setNormalize(bool on);
     [[nodiscard]] bool centreFocus() const { return centreFocus_; }
     void setCentreFocus(bool on);
     [[nodiscard]] int debugLevel() const { return static_cast<int>(transform_.debug); }
@@ -85,30 +92,17 @@ public:
     // Output
     [[nodiscard]] Container container() const { return container_; }
     void setContainer(Container container);
+    // The chosen sample format; a preset overrides it while it is on.
     [[nodiscard]] Encoding encoding() const { return encoding_; }
     void setEncoding(Encoding encoding);
+    [[nodiscard]] OutputPreset outputPreset() const { return outputPreset_; }
+    void setOutputPreset(OutputPreset preset);
+    // The sample format and rate exports use: the preset's, or the chosen format at the source rate (0).
+    [[nodiscard]] Encoding effectiveEncoding() const;
+    [[nodiscard]] std::uint32_t outputRate() const;
     [[nodiscard]] QString outputPath() const { return outputPath_; }
     void setOutputPath(const QString& path);
     [[nodiscard]] QString lastFolder() const { return lastFolder_; }
-
-    // Tempo: the beat is found after the source is checked. Evening out the tempo builds a time map
-    // that moves the beat onto an even grid. It needs a steady beat, and renders with the offline
-    // engine whatever the real-time setting says.
-    [[nodiscard]] TempoState tempoState() const { return tempoState_; }
-    [[nodiscard]] const std::optional<TempoAnalysis>& tempo() const { return tempo_; }
-    [[nodiscard]] QString tempoSummary() const;
-    [[nodiscard]] bool steadyTempo() const { return steadyTempo_; }
-    void setSteadyTempo(bool on);
-    [[nodiscard]] bool steadyTempoAvailable() const;
-    // Why evening out the tempo does not apply, or empty when it does.
-    [[nodiscard]] QString steadyTempoNote() const;
-
-    // Maps that came with an opened render job. They are kept and rendered as they are.
-    [[nodiscard]] const Maps& maps() const { return maps_; }
-    [[nodiscard]] bool hasMaps() const { return !maps_.empty(); }
-    void setMaps(const Maps& maps);
-    void clearMaps();
-    [[nodiscard]] QString mapsSummary() const;
 
     // Plan
     [[nodiscard]] const std::optional<RenderPlan>& plan() const { return plan_; }
@@ -171,12 +165,13 @@ signals:
     void sourceChanged();
     void transformChanged();
     void outputChanged();
-    void mapsChanged();
     void planChanged();
     void jobChanged();
     void logChanged();
     void playbackChanged();
-    void tempoChanged();
+    // New log text to add to what is shown, and the log being emptied.
+    void logAppended(const QString& text);
+    void logCleared();
     void artifactFinished(const QString& message, bool failed);
 
 private:
@@ -188,8 +183,13 @@ private:
     void suggestOutput();
     [[nodiscard]] std::optional<double> parsedTime(QString* error) const;
     void writeArtifact(const QString& path, std::string text, const QString& done);
-    [[nodiscard]] std::optional<RenderRequest> buildRequest(QString* steadyError) const;
-    void analyzeTempo(std::uint64_t generation);
+    struct Worker {
+        std::jthread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    // Starts `work` in `slot`. A worker still in the slot is asked to stop and kept until it has,
+    // so the GUI thread never waits for one.
+    void startWorker(Worker& slot, std::function<void(std::stop_token)> work);
     void startPreview(bool original);
     void updatePlaybackText();
 
@@ -218,12 +218,8 @@ private:
     bool outputSuggested_ = true;
     QString lastFolder_;
 
-    TempoState tempoState_ = TempoState::none;
-    std::optional<TempoAnalysis> tempo_;
-    QString tempoError_;
-    bool steadyTempo_ = false;
+    OutputPreset outputPreset_ = OutputPreset::none;
 
-    Maps maps_;
     std::optional<RenderPlan> plan_;
     QString planError_;
 
@@ -251,10 +247,10 @@ private:
     int underruns_ = 0;
     double lastOutputDuration_ = 0;
 
-    std::jthread source_;
-    std::jthread tempoWorker_;
-    std::jthread render_;
-    std::jthread io_;
+    Worker source_;
+    Worker render_;
+    Worker io_;
+    std::vector<Worker> retired_;  // replaced workers that may still be running
 };
 
 }

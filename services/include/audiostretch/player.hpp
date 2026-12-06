@@ -5,8 +5,12 @@
 #include <QObject>
 #include <QString>
 
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <memory>
-#include <vector>
+#include <mutex>
+#include <thread>
 
 namespace audiostretch {
 
@@ -52,12 +56,22 @@ signals:
 
 private:
     struct Session;
-    void finish(Session* session);
+    void finish(std::uint64_t id);
+    void fail(std::uint64_t id, const QString& message);
     void retire();
+    // Closes a session on the reaper thread: joining its producer and closing the device can take
+    // as long as a seek or a decode, which the GUI thread must never wait for.
+    void close(std::unique_ptr<Session> session);
 
     Output output_;
+    std::uint64_t nextId_ = 1;
     std::unique_ptr<Session> session_;
-    std::vector<std::unique_ptr<Session>> retiring_;  // fading out before they close
+
+    std::mutex reaperMutex_;
+    std::condition_variable reaperWake_;
+    std::deque<std::unique_ptr<Session>> closing_;
+    bool reaperStop_ = false;
+    std::thread reaper_;
 };
 
 }

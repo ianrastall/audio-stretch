@@ -5,9 +5,10 @@ Part of Titania. Changes the tempo, duration and pitch of an audio file with the
 - Time by tempo change, speed multiplier, source and target BPM, time ratio or output duration.
 - Pitch by semitones, cents or frequency ratio, with optional formant preservation.
 - A live preview of the stretched sound before export. Changes to the settings are heard while it plays, and it switches to the original at the same point for comparison.
-- The beat is found when a source opens and fills in the source BPM. **Even out tempo drift** moves each beat onto an even grid at the average tempo, for recordings that speed up and slow down.
+- The source's loudness (EBU R128) is measured when it opens. **Bring the source to −16 LUFS before stretching** leaves headroom, so a render rarely clips; **Ignore clipping** clamps what is left instead of starting the render again at a lower gain.
+- **Always save as 16-bit, 44.1 kHz** or **Always save as 24-bit, 96 kHz** fixes the output format for every export. A lower rate is reached before the stretch, so it also renders faster.
 - Playback of the last export.
-- Time, pitch and frequency maps from render jobs and the CLI (`--timemap`, `--pitchmap`, `--freqmap`).
+- The CLI also renders time, pitch and frequency maps (`--timemap`, `--pitchmap`, `--freqmap`) and evens out tempo drift (`--steady-tempo`). The app no longer edits maps and refuses render jobs that carry them.
 - Render jobs, render receipts and PowerShell replay scripts, which `audio-stretch-cli` can run again.
 - Every export is checked against the expected duration and published only after a successful render. An existing file is replaced only after you approve it.
 

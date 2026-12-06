@@ -5,7 +5,6 @@
 #include <audiostretch/player.hpp>
 #include <audiostretch/render.hpp>
 #include <audiostretch/stream.hpp>
-#include <audiostretch/tempo.hpp>
 #include <audiostretch/transform.hpp>
 #include <audiostretch/version.hpp>
 
@@ -163,6 +162,10 @@ MainViewModel::MainViewModel(QObject* parent)
     , status_(QStringLiteral("Ready"))
     , player_(new Player(this))
 {
+    // A render that clips does not start again from the beginning: the source is brought to
+    // -16 LUFS first, and any clipping left is clamped.
+    transform_.normalize = true;
+    transform_.clamp = true;
     connect(player_, &Player::positionChanged, this, [this](double seconds) {
         playbackPosition_ = seconds;
         updatePlaybackText();
@@ -189,10 +192,28 @@ MainViewModel::MainViewModel(QObject* parent)
 
 MainViewModel::~MainViewModel()
 {
-    tempoWorker_.request_stop();
-    source_.request_stop();
-    render_.request_stop();
-    io_.request_stop();
+    for (Worker* worker : { &source_, &render_, &io_ }) {
+        worker->thread.request_stop();
+    }
+    for (Worker& worker : retired_) {
+        worker.thread.request_stop();
+    }
+}
+
+void MainViewModel::startWorker(Worker& slot, std::function<void(std::stop_token)> work)
+{
+    // Finished workers return at once from the join in their destructor.
+    std::erase_if(retired_, [](const Worker& worker) { return worker.done->load(std::memory_order_acquire); });
+    if (slot.thread.joinable()) {
+        slot.thread.request_stop();
+        retired_.push_back(std::move(slot));
+    }
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    slot.done = done;
+    slot.thread = std::jthread([work = std::move(work), done](std::stop_token stop) {
+        work(std::move(stop));
+        done->store(true, std::memory_order_release);
+    });
 }
 
 QString MainViewModel::applicationVersion()
@@ -224,10 +245,17 @@ QString MainViewModel::sourceSummary() const
         return {};
     }
     const AudioInfo& info = *sourceInfo_;
-    return QStringLiteral("%1 kHz · %2 · %3 · %4 · %5 frames%6")
+    QString level;
+    if (std::isfinite(info.loudness)) {
+        level = QStringLiteral(" · %1 LUFS").arg(QString::fromStdString(std::format("{:.1f}", info.loudness)));
+        if (info.peak > 0) {
+            level += QStringLiteral(", peak %1 dBFS").arg(QString::fromStdString(std::format("{:.1f}", 20 * std::log10(info.peak))));
+        }
+    }
+    return QStringLiteral("%1 kHz · %2 · %3 · %4 · %5 frames%6%7")
         .arg(displayNumber(info.sample_rate / 1000.0, 3), channelText(info.channels), codecText(info), formatDuration(info.duration))
         .arg(QLocale::c().toString(static_cast<qulonglong>(info.frame_count)))
-        .arg(info.lossy ? QStringLiteral(" · lossy source") : QString());
+        .arg(info.lossy ? QStringLiteral(" · lossy source") : QString(), level);
 }
 
 void MainViewModel::openSource(const QString& path)
@@ -243,27 +271,18 @@ void MainViewModel::openSource(const QString& path)
         updatePlaybackText();
     }
     const std::uint64_t generation = ++sourceGeneration_;
-    tempoWorker_ = {};
-    tempo_.reset();
-    tempoState_ = TempoState::none;
-    tempoError_.clear();
-    emit tempoChanged();
     sourcePath_ = QDir::toNativeSeparators(path);
     sourceState_ = SourceState::checking;
     sourceInfo_.reset();
     sourceError_.clear();
     sourceProgress_ = 0;
     lastFolder_ = QFileInfo(path).absolutePath();
-    if (!maps_.empty()) {
-        maps_ = {};
-        emit mapsChanged();
-    }
     suggestOutput();
     emit sourceChanged();
     replan();
     setStatus(QStringLiteral("Checking the source…"));
 
-    source_ = std::jthread([this, generation, file = toPath(path)](std::stop_token stop) {
+    startWorker(source_, [this, generation, file = toPath(path)](std::stop_token stop) {
         int lastPercent = -1;
         auto info = probe(file, stop, [&](double fraction) {
             const int percent = static_cast<int>(fraction * 100);
@@ -289,7 +308,6 @@ void MainViewModel::openSource(const QString& path)
                 sourceInfo_ = *info;
                 sourceState_ = SourceState::ready;
                 setStatus(QStringLiteral("Ready"));
-                analyzeTempo(generation);
             } else {
                 sourceState_ = SourceState::failed;
                 sourceError_ = fromUtf8(info.error());
@@ -389,7 +407,7 @@ void MainViewModel::setPitchMode(PitchMode mode)
     }
     pitchMode_ = mode;
     pitchValue_ = mode == PitchMode::frequency ? QStringLiteral("1") : QStringLiteral("0");
-    if (mode == PitchMode::unchanged && maps_.pitch_points.empty()) {
+    if (mode == PitchMode::unchanged) {
         transform_.preserve_formants = false;
     }
     emit transformChanged();
@@ -418,6 +436,7 @@ AUDIOSTRETCH_FLAG_SETTER(setRealtime, transform_.realtime)
 AUDIOSTRETCH_FLAG_SETTER(setShortWindow, transform_.short_window)
 AUDIOSTRETCH_FLAG_SETTER(setPitchHq, transform_.pitch_hq)
 AUDIOSTRETCH_FLAG_SETTER(setClamp, transform_.clamp)
+AUDIOSTRETCH_FLAG_SETTER(setNormalize, transform_.normalize)
 AUDIOSTRETCH_FLAG_SETTER(setCentreFocus, centreFocus_)
 AUDIOSTRETCH_FLAG_SETTER(setDiagnosticTicks, transform_.diagnostic_ticks)
 #undef AUDIOSTRETCH_FLAG_SETTER
@@ -462,6 +481,41 @@ void MainViewModel::setEncoding(Encoding encoding)
     }
 }
 
+void MainViewModel::setOutputPreset(OutputPreset preset)
+{
+    if (outputPreset_ != preset) {
+        outputPreset_ = preset;
+        emit outputChanged();
+        replan();
+    }
+}
+
+Encoding MainViewModel::effectiveEncoding() const
+{
+    switch (outputPreset_) {
+    case OutputPreset::cd:
+        return Encoding::pcm16;
+    case OutputPreset::hires:
+        return Encoding::pcm24;
+    case OutputPreset::none:
+        break;
+    }
+    return encoding_;
+}
+
+std::uint32_t MainViewModel::outputRate() const
+{
+    switch (outputPreset_) {
+    case OutputPreset::cd:
+        return 44100;
+    case OutputPreset::hires:
+        return 96000;
+    case OutputPreset::none:
+        break;
+    }
+    return 0;
+}
+
 void MainViewModel::setOutputPath(const QString& path)
 {
     const QString native = QDir::toNativeSeparators(path.trimmed());
@@ -478,118 +532,6 @@ void MainViewModel::setOutputPath(const QString& path)
     }
     emit outputChanged();
     replan();
-}
-
-void MainViewModel::setMaps(const Maps& maps)
-{
-    maps_ = maps;
-    emit mapsChanged();
-    replan();
-}
-
-void MainViewModel::clearMaps()
-{
-    if (!maps_.empty()) {
-        maps_ = {};
-        emit mapsChanged();
-        replan();
-    }
-}
-
-QString MainViewModel::mapsSummary() const
-{
-    QStringList parts;
-    if (!maps_.time_points.empty()) {
-        parts << QStringLiteral("a time map with %1 anchor(s)").arg(maps_.time_points.size());
-    }
-    if (!maps_.pitch_points.empty()) {
-        const QString kind = maps_.pitch_kind == MapKind::frequency ? QStringLiteral("a frequency map") : QStringLiteral("a pitch map");
-        parts << QStringLiteral("%1 with %2 point(s)").arg(kind).arg(maps_.pitch_points.size());
-    }
-    if (parts.isEmpty()) {
-        return {};
-    }
-    return QStringLiteral("The render job brought %1.").arg(parts.join(QStringLiteral(" and ")));
-}
-
-void MainViewModel::analyzeTempo(std::uint64_t generation)
-{
-    tempoState_ = TempoState::detecting;
-    tempo_.reset();
-    tempoError_.clear();
-    emit tempoChanged();
-    replan();
-    tempoWorker_ = std::jthread([this, generation, file = toPath(sourcePath_)](std::stop_token stop) {
-        auto analysis = analyze_tempo(file, stop);
-        if (stop.stop_requested()) {
-            return;
-        }
-        QMetaObject::invokeMethod(this, [this, generation, analysis = std::move(analysis)] {
-            if (generation != sourceGeneration_) {
-                return;
-            }
-            if (analysis) {
-                tempo_ = *analysis;
-                tempoState_ = TempoState::ready;
-                if (tempo_->reliable) {
-                    // The source's tempo is a fact about the source: the BPM fields start from it.
-                    sourceBpm_ = displayNumber(tempo_->bpm, 1);
-                    emit transformChanged();
-                }
-            } else {
-                tempoState_ = TempoState::failed;
-                tempoError_ = fromUtf8(analysis.error());
-            }
-            emit tempoChanged();
-            replan();
-        }, Qt::QueuedConnection);
-    });
-}
-
-QString MainViewModel::tempoSummary() const
-{
-    switch (tempoState_) {
-    case TempoState::detecting:
-        return QStringLiteral("Finding the beat…");
-    case TempoState::ready:
-        return fromUtf8(tempo_->summary);
-    case TempoState::failed:
-        return QStringLiteral("The beat could not be found: %1").arg(tempoError_);
-    case TempoState::none:
-        break;
-    }
-    return {};
-}
-
-void MainViewModel::setSteadyTempo(bool on)
-{
-    if (steadyTempo_ != on) {
-        steadyTempo_ = on;
-        emit tempoChanged();
-        replan();
-    }
-}
-
-bool MainViewModel::steadyTempoAvailable() const
-{
-    return tempoState_ == TempoState::ready && tempo_ && tempo_->reliable && maps_.empty();
-}
-
-QString MainViewModel::steadyTempoNote() const
-{
-    if (tempoState_ == TempoState::detecting) {
-        return QStringLiteral("Available once the beat is found.");
-    }
-    if (tempoState_ != TempoState::ready) {
-        return sourceInfo_ ? QStringLiteral("Needs a source with a steady beat.") : QString();
-    }
-    if (!tempo_->reliable) {
-        return QStringLiteral("No steady beat was found in this source.");
-    }
-    if (!maps_.empty()) {
-        return QStringLiteral("The render job's maps are used instead.");
-    }
-    return {};
 }
 
 std::optional<double> MainViewModel::parsedTime(QString* error) const
@@ -610,17 +552,12 @@ std::optional<double> MainViewModel::parsedTime(QString* error) const
 
 std::optional<RenderRequest> MainViewModel::request() const
 {
-    return buildRequest(nullptr);
-}
-
-std::optional<RenderRequest> MainViewModel::buildRequest(QString* steadyError) const
-{
     RenderRequest request;
     request.input = toPath(sourcePath_);
     request.output = toPath(outputPath_);
-    request.encoding = encoding_;
+    request.encoding = effectiveEncoding();
+    request.output_rate = outputRate();
     request.centre_focus = centreFocus_;
-    request.maps = maps_;
     request.source_info = sourceInfo_;
     Transform& t = request.transform;
     t = transform_;
@@ -649,14 +586,6 @@ std::optional<RenderRequest> MainViewModel::buildRequest(QString* steadyError) c
         }
         t.pitch_value = *value;
     }
-    if (steadyTempo_ && tempo_ && sourceInfo_ && steadyTempoAvailable()) {
-        if (auto applied = apply_steady_tempo(request, *sourceInfo_, *tempo_); !applied) {
-            if (steadyError) {
-                *steadyError = fromUtf8(applied.error());
-            }
-            return std::nullopt;
-        }
-    }
     return request;
 }
 
@@ -677,16 +606,13 @@ void MainViewModel::replan()
         pitchError_ = QStringLiteral("Enter a number, using a decimal point.");
     }
     if (timeError_.isEmpty() && pitchError_.isEmpty() && sourceInfo_) {
-        QString steadyError;
-        if (const auto current = buildRequest(&steadyError)) {
+        if (const auto current = request()) {
             auto resolved = audiostretch::plan(*current, *sourceInfo_);
             if (resolved) {
                 plan_ = std::move(*resolved);
             } else {
                 planError_ = fromUtf8(resolved.error());
             }
-        } else if (!steadyError.isEmpty()) {
-            planError_ = steadyError;
         }
     }
     emit planChanged();
@@ -706,9 +632,6 @@ QString MainViewModel::planSummary() const
 QStringList MainViewModel::planWarnings() const
 {
     QStringList warnings;
-    if (plan_ && transform_.realtime && !plan_->realtime && steadyTempo_ && steadyTempoAvailable()) {
-        warnings << QStringLiteral("Evening out the tempo renders with the offline engine, so the real-time engine setting does not apply.");
-    }
     if (plan_) {
         for (const std::string& warning : plan_->warnings) {
             warnings << fromUtf8(warning);
@@ -733,9 +656,6 @@ QString MainViewModel::commandPreview() const
         return {};
     }
     QString text = fromUtf8(cli_command(*current, toPath(cliPath())));
-    if (!maps_.empty()) {
-        text += QStringLiteral("\n\nThe maps travel in the render job: export a job and run it with --job.");
-    }
     text += QStringLiteral("\n\nRubber Band options: ") + fromUtf8([this] {
         std::string joined;
         for (const std::string& option : plan_->options) {
@@ -753,8 +673,7 @@ bool MainViewModel::busy() const
 
 bool MainViewModel::canExport() const
 {
-    const bool waitingForBeat = steadyTempo_ && tempoState_ == TempoState::detecting;
-    return sourceState_ == SourceState::ready && plan_ && !outputPath_.isEmpty() && !busy() && !waitingForBeat;
+    return sourceState_ == SourceState::ready && plan_ && !outputPath_.isEmpty() && !busy();
 }
 
 QString MainViewModel::jobStateText() const
@@ -789,6 +708,7 @@ void MainViewModel::appendLog(const QString& text)
         log_.remove(0, log_.size() - log_limit);
     }
     emit logChanged();
+    emit logAppended(text);
 }
 
 void MainViewModel::flushProgress()
@@ -831,6 +751,7 @@ void MainViewModel::exportAudio(bool replace)
     receipt_.clear();
     log_.clear();
     emit logChanged();
+    emit logCleared();
     resultText_.clear();
     phase_ = QStringLiteral("Starting");
     progress_ = 0;
@@ -844,7 +765,7 @@ void MainViewModel::exportAudio(bool replace)
     setJobState(JobState::running);
     setStatus(QStringLiteral("Rendering"));
 
-    render_ = std::jthread([this, job = *current](std::stop_token stop) {
+    startWorker(render_, [this, job = *current](std::stop_token stop) {
         const auto post = [this] {
             // Coalesce: one queued flush carries every update made before it runs.
             if (!flushPosted_) {
@@ -913,7 +834,7 @@ void MainViewModel::exportAudio(bool replace)
 void MainViewModel::cancel()
 {
     if (jobState_ == JobState::running) {
-        render_.request_stop();
+        render_.thread.request_stop();
         setJobState(JobState::cancelling);
         setStatus(QStringLiteral("Cancelling"));
     }
@@ -922,7 +843,7 @@ void MainViewModel::cancel()
 void MainViewModel::writeArtifact(const QString& path, std::string text, const QString& done)
 {
     RenderRequest reference = lastRequest_.value_or(request().value_or(RenderRequest {}));
-    io_ = std::jthread([this, path, text = std::move(text), done, reference = std::move(reference)] {
+    startWorker(io_, [this, path, text = std::move(text), done, reference = std::move(reference)](std::stop_token) {
         QString failure;
         if (const auto valid = validate_artifact_path(toPath(path), reference); !valid) {
             failure = fromUtf8(valid.error());
@@ -983,7 +904,7 @@ void MainViewModel::openJob(const QString& path)
     sourceProgress_ = -1;
     emit sourceChanged();
     setStatus(QStringLiteral("Opening the render job…"));
-    source_ = std::jthread([this, generation, file = toPath(path), name = QFileInfo(path).fileName()](std::stop_token stop) {
+    startWorker(source_, [this, generation, file = toPath(path), name = QFileInfo(path).fileName()](std::stop_token stop) {
         std::string error;
         std::optional<RenderRequest> job;
         std::optional<AudioInfo> info;
@@ -994,6 +915,8 @@ void MainViewModel::openJob(const QString& path)
             auto parsed = parse_job(input.readAll().toStdString());
             if (!parsed) {
                 error = parsed.error();
+            } else if (!parsed->maps.empty()) {
+                error = "It has time or pitch maps, which this app no longer edits. Render it with audio-stretch-cli --job.";
             } else {
                 auto probed = probe(parsed->input, stop);
                 if (!probed) {
@@ -1031,6 +954,9 @@ void MainViewModel::openJob(const QString& path)
             outputSuggested_ = false;
             container_ = container_for(job->output).value_or(Container::wav);
             encoding_ = job->encoding;
+            outputPreset_ = job->output_rate == 44100 && job->encoding == Encoding::pcm16 ? OutputPreset::cd
+                : job->output_rate == 96000 && job->encoding == Encoding::pcm24          ? OutputPreset::hires
+                                                                                           : OutputPreset::none;
             centreFocus_ = job->centre_focus;
             const Transform& t = job->transform;
             transform_ = t;
@@ -1040,14 +966,7 @@ void MainViewModel::openJob(const QString& path)
             targetBpm_ = displayNumber(t.target_bpm > 0 ? t.target_bpm : 120, 9);
             pitchMode_ = t.pitch_mode;
             pitchValue_ = displayNumber(t.pitch_value, 9);
-            maps_ = job->maps;
-            // A steady-tempo job carries the map made for its settings; it is made again from the
-            // beat, so it follows any change to the settings.
-            steadyTempo_ = t.steady_tempo;
             transform_.steady_tempo = false;
-            if (t.steady_tempo) {
-                maps_.time_points.clear();
-            }
             if (playing_ == Playing::original || playing_ == Playing::stretched) {
                 stopPlayback();
             }
@@ -1055,8 +974,7 @@ void MainViewModel::openJob(const QString& path)
             emit sourceChanged();
             emit transformChanged();
             emit outputChanged();
-            emit mapsChanged();
-            analyzeTempo(generation);
+            replan();
             setStatus(QStringLiteral("Opened the render job %1").arg(name));
             emit artifactFinished(QStringLiteral("Opened %1. Replacing an existing output still asks first.").arg(name), false);
         }, Qt::QueuedConnection);
@@ -1210,18 +1128,22 @@ void MainViewModel::loadSettings()
     pitchMode_ = static_cast<PitchMode>(std::clamp(settings.value(QStringLiteral("transform/pitchMode"), 0).toInt(), 0, 3));
     pitchValue_ = text("transform/pitchValue", QStringLiteral("0"));
     transform_.preserve_formants = flag("transform/preserveFormants");
-    steadyTempo_ = flag("transform/steadyTempo");
     transform_.realtime = flag("processing/realtime");
     transform_.short_window = flag("processing/shortWindow");
     transform_.pitch_hq = flag("processing/pitchHq");
-    transform_.clamp = flag("processing/clamp");
-    transform_.debug = static_cast<std::uint32_t>(std::clamp(settings.value(QStringLiteral("processing/debug"), 0).toInt(), 0, 2));
+    // Both on by default: a render that clips no longer starts again from the beginning.
+    transform_.clamp = settings.value(QStringLiteral("processing/ignoreClipping"), true).toBool();
+    transform_.normalize = settings.value(QStringLiteral("processing/normalize"), true).toBool();
+    // Diagnostics are for one session; the debug level always starts at 0.
+    transform_.debug = 0;
     centreFocus_ = flag("processing/centreFocus");
     container_ = settings.value(QStringLiteral("output/format"), QStringLiteral("wav")).toString() == QLatin1String("flac") ? Container::flac : Container::wav;
     encoding_ = parse_encoding(text("output/encoding", QStringLiteral("float")).toStdString()).value_or(Encoding::float32);
     if (!supports(container_, encoding_)) {
         encoding_ = Encoding::pcm24;
     }
+    const QString preset = text("output/preset", {});
+    outputPreset_ = preset == QLatin1String("cd") ? OutputPreset::cd : preset == QLatin1String("hires") ? OutputPreset::hires : OutputPreset::none;
     lastFolder_ = text("files/lastFolder", {});
     emit transformChanged();
     emit outputChanged();
@@ -1238,16 +1160,17 @@ void MainViewModel::saveSettings() const
     settings.setValue(QStringLiteral("transform/pitchMode"), static_cast<int>(pitchMode_));
     settings.setValue(QStringLiteral("transform/pitchValue"), pitchValue_);
     settings.setValue(QStringLiteral("transform/preserveFormants"), transform_.preserve_formants);
-    settings.setValue(QStringLiteral("transform/steadyTempo"), steadyTempo_);
     settings.setValue(QStringLiteral("processing/realtime"), transform_.realtime);
     settings.setValue(QStringLiteral("processing/shortWindow"), transform_.short_window);
     settings.setValue(QStringLiteral("processing/pitchHq"), transform_.pitch_hq);
-    settings.setValue(QStringLiteral("processing/clamp"), transform_.clamp);
-    // Level 3 adds audible ticks and is never remembered.
-    settings.setValue(QStringLiteral("processing/debug"), static_cast<int>(std::min<std::uint32_t>(transform_.debug, 2)));
+    settings.setValue(QStringLiteral("processing/ignoreClipping"), transform_.clamp);
+    settings.setValue(QStringLiteral("processing/normalize"), transform_.normalize);
     settings.setValue(QStringLiteral("processing/centreFocus"), centreFocus_);
     settings.setValue(QStringLiteral("output/format"), container_ == Container::flac ? QStringLiteral("flac") : QStringLiteral("wav"));
     settings.setValue(QStringLiteral("output/encoding"), fromUtf8(to_string(encoding_)));
+    settings.setValue(QStringLiteral("output/preset"), outputPreset_ == OutputPreset::cd ? QStringLiteral("cd")
+            : outputPreset_ == OutputPreset::hires                                     ? QStringLiteral("hires")
+                                                                                         : QString());
     settings.setValue(QStringLiteral("files/lastFolder"), lastFolder_);
 }
 

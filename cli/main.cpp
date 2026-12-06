@@ -62,6 +62,7 @@ Processing:
   --pitch-hq                 High-quality pitch in real-time processing
   --centre-focus             Stereo centre focus
   --clamp                    Clamp clipping instead of restarting at reduced gain
+  --normalize                Bring the source to -16 LUFS before stretching
   --debug <0-3>              Rubber Band diagnostics; 3 needs --diagnostic-ticks
   --diagnostic-ticks         Allow audible debug ticks at level 3
 
@@ -75,6 +76,7 @@ Maps (two columns: source position, then target, semitone shift or frequency rat
 
 Output:
   --encoding float|24|16     Default float for WAV, 24 for FLAC
+  --rate <hz>                Output sample rate; default is the source rate
   --overwrite                Replace an existing output
   --plan                     Print the processing plan and stop
   --receipt <file>           Also save the render receipt to a new file
@@ -139,10 +141,10 @@ int exit_code(const std::string& error)
 
 int run(int argc, wchar_t* argv[])
 {
-    static constexpr std::array<std::string_view, 19> valued { "--input", "--output", "--job", "--probe", "--detect-tempo", "--tempo-change", "--tempo-speed",
+    static constexpr std::array<std::string_view, 20> valued { "--rate", "--input", "--output", "--job", "--probe", "--detect-tempo", "--tempo-change", "--tempo-speed",
         "--bpm", "--time", "--duration", "--pitch", "--cents", "--frequency", "--debug", "--timemap", "--pitchmap", "--freqmap",
         "--encoding", "--receipt" };
-    static constexpr std::array<std::string_view, 14> switches { "--formant", "--realtime", "--draft", "--pitch-hq", "--centre-focus", "--steady-tempo",
+    static constexpr std::array<std::string_view, 15> switches { "--normalize", "--formant", "--realtime", "--draft", "--pitch-hq", "--centre-focus", "--steady-tempo",
         "--clamp", "--diagnostic-ticks", "--map-seconds", "--overwrite", "--plan", "--quiet", "--version", "--help" };
 
     Options options;
@@ -285,6 +287,7 @@ int run(int argc, wchar_t* argv[])
         t.short_window = options.has("--draft");
         t.pitch_hq = options.has("--pitch-hq");
         t.clamp = options.has("--clamp");
+        t.normalize = options.has("--normalize");
         t.diagnostic_ticks = options.has("--diagnostic-ticks");
         request.centre_focus = options.has("--centre-focus");
 
@@ -324,6 +327,13 @@ int run(int argc, wchar_t* argv[])
         }
     }
     request.overwrite = options.has("--overwrite");
+    if (const auto rate = options.value("--rate")) {
+        const auto hz = parse_number(*rate);
+        if (!hz || *hz < 8000 || *hz > 192000 || *hz != std::floor(*hz)) {
+            return failure("--rate needs a whole number of hertz from 8000 to 192000, such as 44100.", 2);
+        }
+        request.output_rate = static_cast<std::uint32_t>(*hz);
+    }
 
     // Steady tempo: from the switch, or from a job that asks for it without carrying its map.
     if (options.has("--steady-tempo") || (request.transform.steady_tempo && request.maps.time_points.empty())) {

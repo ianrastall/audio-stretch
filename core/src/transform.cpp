@@ -1,5 +1,7 @@
 #include <audiostretch/transform.hpp>
 
+#include <audiostretch/loudness.hpp>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -311,6 +313,9 @@ Result<RenderPlan> plan(const RenderRequest& request, const AudioInfo& info)
         || info.duration <= 0) {
         return fail("Audio must have a known positive duration and at most 2,147,483,647 frames.");
     }
+    if (request.output_rate != 0 && (request.output_rate < 8000 || request.output_rate > 192000)) {
+        return fail("The output sample rate must be from 8 to 192 kHz.");
+    }
 
     const Transform& t = request.transform;
     Result<double> ratio = 1.0;
@@ -463,7 +468,32 @@ Result<RenderPlan> plan(const RenderRequest& request, const AudioInfo& info)
     }
     if (t.clamp) {
         options.emplace_back("--ignore-clipping");
-        warnings.emplace_back("Clipping is clamped without a recovery restart and may distort the result.");
+    }
+    result.output_rate = request.output_rate != 0 ? request.output_rate : info.sample_rate;
+    std::string level;
+    if (t.normalize) {
+        if (std::isfinite(info.loudness)) {
+            double gain_db = loudness_target - info.loudness;
+            if (gain_db > 0 && info.peak > 0) {
+                const double headroom = normalize_peak_ceiling - 20.0 * std::log10(info.peak);
+                if (gain_db > headroom) {
+                    gain_db = std::max(0.0, headroom);
+                    warnings.emplace_back(std::format("The source is raised by {:.1f} dB only, so its peaks stay below {:.0f} dBFS.", gain_db,
+                        normalize_peak_ceiling));
+                }
+            }
+            result.input_gain_db = gain_db;
+            result.input_gain = std::pow(10.0, gain_db / 20.0);
+            level = std::format(" · Source {:.1f} LUFS, gain {:+.1f} dB", info.loudness, gain_db);
+        } else if (info.peak < 0) {
+            level = " · Loudness measured when the render starts";
+        } else {
+            level = " · Source silent, gain unchanged";
+        }
+    }
+    std::string rate;
+    if (result.output_rate != info.sample_rate) {
+        rate = std::format(" · Output {} kHz", format_number(result.output_rate / 1000.0));
     }
     if (t.debug > 0) {
         options.insert(options.end(), { "--debug", std::to_string(t.debug) });
@@ -499,8 +529,8 @@ Result<RenderPlan> plan(const RenderRequest& request, const AudioInfo& info)
     result.time_map = std::move(time_map);
     result.pitch_map = maps.pitch_points;
     result.pitch_kind = maps.pitch_kind;
-    result.summary = std::format("Time {:.9f}× · Frequency {:.9f}× · Expected {:.6f}s · R3/Finer {}", result.time_ratio,
-        result.frequency_ratio, result.expected_duration, result.realtime ? "real-time file render" : "offline");
+    result.summary = std::format("Time {:.9f}× · Frequency {:.9f}× · Expected {:.6f}s · R3/Finer {}{}{}", result.time_ratio,
+        result.frequency_ratio, result.expected_duration, result.realtime ? "real-time file render" : "offline", level, rate);
     return result;
 }
 

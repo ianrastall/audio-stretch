@@ -19,6 +19,7 @@ endif()
 add_library(core STATIC
     src/job.cpp
     src/json_io.hpp
+    src/loudness.cpp
     src/media.cpp
     src/platform.cpp
     src/platform.hpp
@@ -28,6 +29,7 @@ add_library(core STATIC
     src/transform.cpp
     src/version.cpp
     include/audiostretch/job.hpp
+    include/audiostretch/loudness.hpp
     include/audiostretch/media.hpp
     include/audiostretch/model.hpp
     include/audiostretch/render.hpp

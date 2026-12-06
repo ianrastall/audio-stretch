@@ -8,6 +8,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <format>
@@ -174,6 +175,39 @@ TEST_CASE("the preview seeks, switches to the original and changes speed while p
     CHECK(recorder.stopped);
     CHECK_FALSE(player.playing());
     run_for(0.1);
+}
+
+TEST_CASE("play, seek and stop never wait for the stream on the calling thread")
+{
+    application();
+    Folder folder;
+    const auto file = write_tone(folder.path() / "tone.wav", 30);
+    Player player(nullptr, Player::Output::silent);
+    StreamSettings stretched;
+    stretched.segments = { StreamSegment { 0, 1.25, 1.0 } };
+    stretched.preserve_formants = true;
+    stretched.pitch_hq = true;
+
+    // Each call returns at once; closing a session, which joins its producer, happens elsewhere.
+    double slowest = 0;
+    const auto timed = [&](const std::function<void()>& call) {
+        const auto start = std::chrono::steady_clock::now();
+        call();
+        slowest = std::max(slowest, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    };
+    for (int round = 0; round < 20; ++round) {
+        timed([&] { player.play(QString::fromStdWString(file.wstring()), stretched, round % 7); });
+        for (int seek = 0; seek < 5; ++seek) {
+            timed([&] { player.seek(seek * 3.0); });
+            QCoreApplication::processEvents();
+        }
+        stretched.short_window = !stretched.short_window;
+        timed([&] { player.setSettings(stretched); });
+        run_for(0.01);
+        timed([&] { player.stop(); });
+    }
+    CHECK(slowest < 20);
+    CHECK_FALSE(player.playing());
 }
 
 TEST_CASE("the player reports a file it cannot open")

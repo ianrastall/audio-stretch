@@ -2,6 +2,7 @@
 // tests/verify_r3.py and tests/verify_audio.py. Synthetic signals do not replace listening to music.
 
 #include <audiostretch/job.hpp>
+#include <audiostretch/loudness.hpp>
 #include <audiostretch/media.hpp>
 #include <audiostretch/render.hpp>
 #include <audiostretch/transform.hpp>
@@ -269,6 +270,109 @@ TEST_CASE("clipping restarts at reduced gain or clamps", "[audio]")
             CHECK(outcome->gain < 1);
         }
     }
+}
+
+TEST_CASE("loudness follows BS.1770 calibration")
+{
+    for (const std::uint32_t sample_rate : { 44100u, 48000u, 96000u }) {
+        INFO(sample_rate);
+        const auto measure = [&](std::uint32_t channels, double amplitude, double seconds) {
+            LoudnessMeter meter(sample_rate, channels);
+            const auto frames = static_cast<std::size_t>(seconds * sample_rate);
+            std::vector<float> block(frames * channels);
+            for (std::size_t i = 0; i < frames; ++i) {
+                const double x = amplitude * std::sin(2 * pi * 997 * static_cast<double>(i) / sample_rate);
+                for (std::uint32_t c = 0; c < channels; ++c) {
+                    block[i * channels + c] = static_cast<float>(x);
+                }
+            }
+            meter.add(block.data(), frames);
+            return std::pair { meter.integrated(), meter.peak() };
+        };
+        // A full-scale 997 Hz sine in one channel reads -3.01 LUFS; the same at 0.1 in two reads -20.
+        CHECK(std::fabs(measure(1, 1.0, 5).first + 3.01) < 0.05);
+        CHECK(std::fabs(measure(2, 0.1, 5).first + 20.0) < 0.05);
+        CHECK(std::fabs(measure(2, 0.1, 5).second - 0.1) < 1e-4);
+        CHECK(std::isnan(measure(2, 0.0, 5).first));
+        CHECK(std::isnan(measure(2, 0.5, 0.3).first));
+    }
+}
+
+TEST_CASE("normalization gain is capped by the source peak")
+{
+    AudioInfo info;
+    info.sample_rate = rate;
+    info.channels = 2;
+    info.frame_count = rate * 10;
+    info.duration = 10;
+    info.loudness = -30;
+    info.peak = 0.5;  // -6.02 dBFS
+    RenderRequest request;
+    request.transform.normalize = true;
+    auto planned = plan(request, info);
+    REQUIRE(planned);
+    // 14 dB would reach -16 LUFS, but the peak may rise only to -1 dBFS.
+    CHECK(std::fabs(planned->input_gain_db - (-1 - 20 * std::log10(0.5))) < 1e-9);
+    CHECK(std::ranges::any_of(planned->warnings, [](const std::string& w) { return w.contains("raised by"); }));
+    info.loudness = -9;
+    planned = plan(request, info);
+    REQUIRE(planned);
+    CHECK(std::fabs(planned->input_gain_db + 7) < 1e-9);
+    CHECK(std::fabs(planned->input_gain - std::pow(10.0, -7.0 / 20)) < 1e-12);
+    request.transform.normalize = false;
+    planned = plan(request, info);
+    REQUIRE(planned);
+    CHECK(planned->input_gain == 1);
+    request.output_rate = 4000;
+    CHECK_FALSE(plan(request, info));
+}
+
+TEST_CASE("normalizing to -16 LUFS avoids the clipping restart", "[audio]")
+{
+    TempFolder temp;
+    const auto loud = temp.path() / "loud.wav";
+    write_tone(loud, 440, 1.2, 6, Encoding::float32);
+    const auto output = temp.path() / "normalized.wav";
+    const auto outcome = render_file(loud, output, [](RenderRequest& r) {
+        r.transform.pitch_mode = PitchMode::semitones, r.transform.pitch_value = 7, r.transform.normalize = true;
+    });
+    REQUIRE(outcome);
+    CHECK(outcome->clipping_messages.empty());
+    CHECK(outcome->gain == 1);
+    // A 1.2 sine at 440 Hz reads about -2.1 LUFS, so the source comes down about 13.9 dB.
+    CHECK(std::fabs(outcome->plan.input_gain_db + 13.9) < 0.2);
+    CHECK(std::fabs(outcome->output.loudness + 16) < 0.5);
+    CHECK(outcome->receipt_json.contains("\"input_gain_db\""));
+}
+
+TEST_CASE("the output sample rate is converted before or after stretching", "[audio]")
+{
+    TempFolder temp;
+    // Down: 96 kHz stereo to 44.1 kHz 16-bit; the stretch runs at 44.1 kHz.
+    const auto high = temp.path() / "high.flac";
+    write_signal(high, 3, [](std::size_t i) { return 0.3 * std::sin(2 * pi * 440 * static_cast<double>(i) / 96000); }, Encoding::pcm24, 96000, 2);
+    const auto down = temp.path() / "down.wav";
+    const auto lowered = render_file(high, down, [](RenderRequest& r) {
+        r.encoding = Encoding::pcm16, r.output_rate = 44100, r.transform.time_value = 10;
+    });
+    REQUIRE(lowered);
+    CHECK(lowered->output.sample_rate == 44100);
+    CHECK(lowered->output.bit_depth == 16);
+    CHECK(lowered->output.channels == 2);
+    CHECK(std::fabs(lowered->output.duration - 3 / 1.1) < 0.01);
+    CHECK(std::fabs(hz(samples(down)) - 440) < 2);
+
+    // Up: 44.1 kHz to 96 kHz 24-bit; the stretch runs at 44.1 kHz and the result is converted.
+    const auto low = temp.path() / "low.wav";
+    write_tone(low, 440, 0.3, 3);
+    const auto up = temp.path() / "up.flac";
+    const auto raised = render_file(low, up, [](RenderRequest& r) { r.encoding = Encoding::pcm24, r.output_rate = 96000, r.transform.time_value = -10; });
+    REQUIRE(raised);
+    CHECK(raised->output.sample_rate == 96000);
+    CHECK(raised->output.bit_depth == 24);
+    CHECK(std::fabs(raised->output.duration - 3 / 0.9) < 0.01);
+    // hz() counts 44,100 samples as a second, so 440 Hz at 96 kHz reads 440 * 44100 / 96000.
+    CHECK(std::fabs(hz(samples(up)) - 440.0 * rate / 96000) < 1);
 }
 
 TEST_CASE("debug level 3 needs explicit consent", "[audio]")

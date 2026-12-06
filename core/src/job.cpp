@@ -4,6 +4,7 @@
 #include "platform.hpp"
 
 #include <cmath>
+#include <limits>
 #include <format>
 
 namespace audiostretch {
@@ -57,6 +58,8 @@ Json to_json(const AudioInfo& info)
         { "lossy", info.lossy },
         { "sample_rate", info.sample_rate },
         { "sha256", info.sha256 },
+        { "loudness_lufs", std::isfinite(info.loudness) ? Json(info.loudness) : Json(nullptr) },
+        { "sample_peak", info.peak },
     };
 }
 
@@ -74,6 +77,7 @@ Json to_json(const Transform& t)
         { "short_window", t.short_window },
         { "pitch_hq", t.pitch_hq },
         { "clamp", t.clamp },
+        { "normalize_loudness", t.normalize },
         { "debug", t.debug },
         { "diagnostic_ticks", t.diagnostic_ticks },
         { "steady_tempo", t.steady_tempo },
@@ -108,6 +112,7 @@ Json to_json(const RenderRequest& request)
         { "encoding", std::string(to_string(request.encoding)) },
         { "overwrite", false },
         { "centre_focus", request.centre_focus },
+        { "output_rate", request.output_rate },
         { "tempo_change", 0.0 },
         { "transform", to_json(request.transform) },
         { "maps", to_json(request.maps) },
@@ -129,7 +134,9 @@ Json to_json(const RenderPlan& plan)
     return Json {
         { "expected_duration", plan.expected_duration },
         { "frequency_ratio", plan.frequency_ratio },
+        { "input_gain_db", plan.input_gain_db },
         { "options", plan.options },
+        { "output_rate", plan.output_rate },
         { "output_frames", plan.output_frames },
         { "pitch_kind", static_cast<int>(plan.pitch_kind) },
         { "pitch_map_text", pitch_map },
@@ -153,6 +160,8 @@ Result<AudioInfo> info_from_json(const Json& json)
         info.lossy = value_or<bool>(json, "lossy", false);
         info.frame_count = value_or<std::uint64_t>(json, "frame_count", 0);
         info.sha256 = value_or<std::string>(json, "sha256", {});
+        info.loudness = value_or<double>(json, "loudness_lufs", std::numeric_limits<double>::quiet_NaN());
+        info.peak = value_or<double>(json, "sample_peak", -1.0);
         return info;
     } catch (const std::exception& error) {
         return fail(std::format("Invalid source description: {}", error.what()));
@@ -175,6 +184,7 @@ Result<RenderRequest> request_from_json(const Json& json)
         request.encoding = *encoding;
         request.overwrite = false;
         request.centre_focus = value_or<bool>(json, "centre_focus", false);
+        request.output_rate = value_or<std::uint32_t>(json, "output_rate", 0);
         if (present(json, "transform")) {
             const Json& t = json.at("transform");
             Transform& transform = request.transform;
@@ -189,6 +199,7 @@ Result<RenderRequest> request_from_json(const Json& json)
             transform.short_window = value_or<bool>(t, "short_window", false);
             transform.pitch_hq = value_or<bool>(t, "pitch_hq", false);
             transform.clamp = value_or<bool>(t, "clamp", false);
+            transform.normalize = value_or<bool>(t, "normalize_loudness", false);
             transform.debug = value_or<std::uint32_t>(t, "debug", 0);
             transform.diagnostic_ticks = value_or<bool>(t, "diagnostic_ticks", false);
             transform.steady_tempo = value_or<bool>(t, "steady_tempo", false);
@@ -358,6 +369,10 @@ std::string cli_command(const RenderRequest& request, const std::filesystem::pat
     flag(t.short_window, "--draft");
     flag(t.pitch_hq, "--pitch-hq");
     flag(t.clamp, "--clamp");
+    flag(t.normalize, "--normalize");
+    if (request.output_rate != 0) {
+        command += std::format(" --rate {}", request.output_rate);
+    }
     if (t.debug > 0) {
         command += std::format(" --debug {}", t.debug);
     }

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -40,6 +41,10 @@ struct AudioInfo {
     bool lossy = false;
     std::uint64_t frame_count = 0;  // decoded frames, including any gapless trimming
     std::string sha256;  // lowercase hex of the file bytes
+    // Integrated loudness in LUFS (BS.1770), NaN when silent or not measured, and the sample peak
+    // (linear), -1 when not measured.
+    double loudness = std::numeric_limits<double>::quiet_NaN();
+    double peak = -1;
 };
 
 struct Transform {
@@ -53,7 +58,9 @@ struct Transform {
     bool realtime = false;
     bool short_window = false;
     bool pitch_hq = false;
-    bool clamp = false;  // clamp clipped samples instead of restarting at reduced gain
+    bool clamp = false;  // clamp clipped samples instead of restarting at reduced gain (--ignore-clipping)
+    // Bring the source to loudness_target (-16 LUFS) before stretching, so the output rarely clips.
+    bool normalize = false;
     std::uint32_t debug = 0;  // Rubber Band debug level 0-3
     bool diagnostic_ticks = false;  // explicit consent for level 3, which adds audible ticks
     // The time map was made by apply_steady_tempo, which moves the detected beats onto an even grid.
@@ -90,6 +97,7 @@ struct RenderRequest {
     Encoding encoding = Encoding::float32;
     bool overwrite = false;  // replacing an existing output was approved
     bool centre_focus = false;
+    std::uint32_t output_rate = 0;  // sample rate of the output; 0 keeps the source rate
     Transform transform;
     Maps maps;
     std::optional<AudioInfo> source_info;  // identity recorded when the job was made
@@ -101,6 +109,9 @@ struct RenderPlan {
     double expected_duration = 0;
     std::uint64_t output_frames = 0;
     bool realtime = false;
+    std::uint32_t output_rate = 0;  // the rate the output is written at
+    double input_gain = 1;  // applied to the source before stretching, from normalization
+    double input_gain_db = 0;
     // The equivalent rubberband-r3 command-line options, for previews and receipts.
     std::vector<std::string> options;
     std::vector<TimeAnchor> time_map;  // normalized: implicit origin omitted, final anchor added
