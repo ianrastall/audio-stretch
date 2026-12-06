@@ -40,7 +40,7 @@ The AppUserModelID is `Jupiter.AudioStretch` and the setup AppId is `EA049E32-11
 
 `Player` runs a producer thread at above-normal priority that keeps 200 ms of audio in a ring buffer ahead of the device callback. It records which source position each buffered frame came from, so the position it reports is the one being heard. A seek or a restart asks the callback to fade the next 5 ms out and drop the rest of the buffer, and then continues from the heard position. Playback stays silent until 60 ms are buffered, and any later shortfall is counted as a dropout. Closing a session (joining its producer, which may be in a seek or a decode, and closing the device) happens on a reaper thread, never on the GUI thread. Tests use miniaudio's null device, which consumes audio at the same pace without sound. Render progress and log lines are coalesced into one queued update. The window has three panes:
 
-- **Transform** (centre): source, preview, time, pitch, processing and output. It scrolls with the mouse wheel over its dropdowns, spin boxes and sliders; they take the wheel only once a click or Tab has focused them (`guardWheel`).
+- **Transform** (centre): source, preview, time, pitch, processing and output, in pairs side by side when the pane is at least 760 px wide and in one column otherwise (`PairedColumns`). The output file name follows the source's title tag and the tempo change (`outputStem`) until a name of one's own is entered. It scrolls with the mouse wheel over its dropdowns, spin boxes and sliders; they take the wheel only once a click or Tab has focused them (`guardWheel`).
 - **Plan**: summary (with the loudness gain and output rate), warnings and the equivalent CLI command.
 - **Log**: Rubber Band messages and render results.
 

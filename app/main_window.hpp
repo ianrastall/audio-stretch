@@ -28,6 +28,8 @@ class MainViewModel;
 
 namespace audiostretch::ui {
 
+class PairedColumns;
+
 // One window: the Transform pane in the centre, Plan and Log panes docked around it.
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -117,6 +119,7 @@ private:
     QCheckBox* cdPreset_ = nullptr;
     QCheckBox* hiresPreset_ = nullptr;
     QLineEdit* outputPath_ = nullptr;
+    PairedColumns* groups_ = nullptr;
     QPushButton* browseOutput_ = nullptr;
     QPushButton* exportButton_ = nullptr;
     QPushButton* cancelButton_ = nullptr;

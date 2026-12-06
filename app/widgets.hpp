@@ -1,10 +1,14 @@
 #pragma once
 
 #include <QString>
+#include <QWidget>
+
+#include <utility>
+#include <vector>
 
 class QFont;
+class QGridLayout;
 class QLabel;
-class QWidget;
 
 namespace audiostretch::ui {
 
@@ -18,5 +22,26 @@ void setErrorText(QLabel* caption, const QString& text);
 // Lets the mouse wheel scroll `page` over its dropdowns, spin boxes and sliders: they take the
 // wheel only after a click or Tab has given them focus.
 void guardWheel(QWidget* page);
+
+// Groups laid out two to a row, each pair side by side, or one under another when the page is
+// narrower than `twoColumnWidth`. Margins 12, spacing 16 (style.md section 4).
+class PairedColumns final : public QWidget {
+public:
+    explicit PairedColumns(int twoColumnWidth, QWidget* parent = nullptr);
+
+    void addPair(QWidget* left, QWidget* right);
+    [[nodiscard]] int columns() const noexcept { return columns_; }
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
+private:
+    void arrange(int columns);
+
+    QGridLayout* grid_;
+    std::vector<std::pair<QWidget*, QWidget*>> pairs_;
+    int twoColumnWidth_;
+    int columns_ = 0;
+};
 
 }

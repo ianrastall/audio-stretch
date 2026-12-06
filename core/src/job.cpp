@@ -60,6 +60,7 @@ Json to_json(const AudioInfo& info)
         { "sha256", info.sha256 },
         { "loudness_lufs", std::isfinite(info.loudness) ? Json(info.loudness) : Json(nullptr) },
         { "sample_peak", info.peak },
+        { "title", info.title },
     };
 }
 
@@ -162,6 +163,7 @@ Result<AudioInfo> info_from_json(const Json& json)
         info.sha256 = value_or<std::string>(json, "sha256", {});
         info.loudness = value_or<double>(json, "loudness_lufs", std::numeric_limits<double>::quiet_NaN());
         info.peak = value_or<double>(json, "sample_peak", -1.0);
+        info.title = value_or<std::string>(json, "title", {});
         return info;
     } catch (const std::exception& error) {
         return fail(std::format("Invalid source description: {}", error.what()));

@@ -37,6 +37,7 @@ struct AudioInfo {
     std::uint32_t channels = 0;
     std::uint32_t bit_depth = 0;  // 0 when the format does not record one
     std::string codec;
+    std::string title;  // the title tag, UTF-8, or empty
     double duration = 0;  // frame_count / sample_rate
     bool lossy = false;
     std::uint64_t frame_count = 0;  // decoded frames, including any gapless trimming

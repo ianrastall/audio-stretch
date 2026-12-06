@@ -8,7 +8,9 @@
 #include <QComboBox>
 #include <QEvent>
 #include <QFont>
+#include <QGridLayout>
 #include <QLabel>
+#include <QResizeEvent>
 #include <QScrollBar>
 
 namespace {
@@ -75,4 +77,58 @@ void audiostretch::ui::setErrorText(QLabel* caption, const QString& text)
     caption->setText(QStringLiteral("<span style=\"color:%1\">%2</span>")
                          .arg(QColor(titania::colors::error).name(), text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>"))));
     caption->show();
+}
+
+audiostretch::ui::PairedColumns::PairedColumns(int twoColumnWidth, QWidget* parent)
+    : QWidget(parent)
+    , grid_(new QGridLayout(this))
+    , twoColumnWidth_(twoColumnWidth)
+{
+    grid_->setContentsMargins(12, 12, 12, 12);
+    grid_->setSpacing(16);
+}
+
+void audiostretch::ui::PairedColumns::addPair(QWidget* left, QWidget* right)
+{
+    left->setParent(this);
+    right->setParent(this);
+    pairs_.emplace_back(left, right);
+    columns_ = 0;
+    arrange(width() >= twoColumnWidth_ ? 2 : 1);
+}
+
+void audiostretch::ui::PairedColumns::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    arrange(event->size().width() >= twoColumnWidth_ ? 2 : 1);
+}
+
+void audiostretch::ui::PairedColumns::arrange(int columns)
+{
+    if (columns == columns_) {
+        return;
+    }
+    columns_ = columns;
+    for (const auto& [left, right] : pairs_) {
+        grid_->removeWidget(left);
+        grid_->removeWidget(right);
+    }
+    for (int row = 0; row < grid_->rowCount(); ++row) {
+        grid_->setRowStretch(row, 0);
+    }
+    int row = 0;
+    for (const auto& [left, right] : pairs_) {
+        if (columns == 2) {
+            grid_->addWidget(left, row, 0);
+            grid_->addWidget(right, row, 1);
+            ++row;
+        } else {
+            grid_->addWidget(left, row++, 0, 1, 2);
+            grid_->addWidget(right, row++, 0, 1, 2);
+        }
+    }
+    grid_->setColumnStretch(0, 1);
+    grid_->setColumnStretch(1, columns == 2 ? 1 : 0);
+    // Spare height goes below the last row, so the groups keep their natural height.
+    grid_->setRowStretch(row, 1);
 }

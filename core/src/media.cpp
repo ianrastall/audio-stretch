@@ -100,6 +100,7 @@ struct AudioReader::State {
     std::uint32_t channels = 0;
     std::uint32_t bit_depth = 0;
     std::string codec_name;
+    std::string title;
     bool lossy = false;
     double estimated = 0;
     AVChannelLayout layout {};
@@ -249,6 +250,57 @@ AudioReader::AudioReader(AudioReader&&) noexcept = default;
 AudioReader& AudioReader::operator=(AudioReader&&) noexcept = default;
 AudioReader::~AudioReader() = default;
 
+namespace {
+
+// Whether `text` is well-formed UTF-8, so it can go into JSON and file names.
+bool valid_utf8(std::string_view text) noexcept
+{
+    for (std::size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        const std::size_t length = lead < 0x80 ? 1 : (lead >> 5) == 0x6 ? 2 : (lead >> 4) == 0xE ? 3 : (lead >> 3) == 0x1E ? 4 : 0;
+        if (length == 0 || i + length > text.size() || (length == 2 && lead < 0xC2)) {
+            return false;
+        }
+        std::uint32_t code = length == 1 ? lead : lead & (0x7F >> length);
+        for (std::size_t k = 1; k < length; ++k) {
+            const auto next = static_cast<unsigned char>(text[i + k]);
+            if ((next & 0xC0) != 0x80) {
+                return false;
+            }
+            code = code << 6 | (next & 0x3F);
+        }
+        if ((length == 3 && (code < 0x800 || (code >= 0xD800 && code <= 0xDFFF))) || (length == 4 && (code < 0x10000 || code > 0x10FFFF))) {
+            return false;
+        }
+        i += length;
+    }
+    return true;
+}
+
+// The title tag of the container, or of the audio stream (Ogg keeps tags there), trimmed.
+std::string title_tag(const AVFormatContext& format, const AVStream& stream)
+{
+    for (const AVDictionary* metadata : { static_cast<const AVDictionary*>(format.metadata), static_cast<const AVDictionary*>(stream.metadata) }) {
+        const AVDictionaryEntry* entry = av_dict_get(metadata, "title", nullptr, 0);
+        if (!entry || !entry->value) {
+            continue;
+        }
+        std::string_view text = entry->value;
+        constexpr std::string_view space = " \t\r\n";
+        const auto first = text.find_first_not_of(space);
+        if (first == std::string_view::npos) {
+            continue;
+        }
+        text = text.substr(first, text.find_last_not_of(space) - first + 1);
+        if (valid_utf8(text)) {
+            return std::string(text);
+        }
+    }
+    return {};
+}
+
+}
+
 Result<AudioReader> AudioReader::open(const std::filesystem::path& path)
 {
     quiet_ffmpeg();
@@ -281,6 +333,7 @@ Result<AudioReader> AudioReader::open(const std::filesystem::path& path)
         }
     }
     const AVStream* stream = format->streams[state->stream];
+    state->title = title_tag(*format, *stream);
     const AVCodecParameters* parameters = stream->codecpar;
     const AVCodec* decoder = avcodec_find_decoder(parameters->codec_id);
     if (!decoder) {
@@ -319,6 +372,7 @@ std::uint32_t AudioReader::sample_rate() const noexcept { return state_->sample_
 std::uint32_t AudioReader::channels() const noexcept { return state_->channels; }
 std::uint32_t AudioReader::bit_depth() const noexcept { return state_->bit_depth; }
 const std::string& AudioReader::codec() const noexcept { return state_->codec_name; }
+const std::string& AudioReader::title() const noexcept { return state_->title; }
 bool AudioReader::lossy() const noexcept { return state_->lossy; }
 double AudioReader::estimated_duration() const noexcept { return state_->estimated; }
 
@@ -639,6 +693,7 @@ Result<AudioInfo> probe(const std::filesystem::path& path, std::stop_token stop,
     info.channels = reader->channels();
     info.bit_depth = reader->bit_depth();
     info.codec = reader->codec();
+    info.title = reader->title();
     info.lossy = reader->lossy();
     const double estimated_frames = reader->estimated_duration() * info.sample_rate;
     std::vector<float> scratch(std::size_t { 16384 } * info.channels);

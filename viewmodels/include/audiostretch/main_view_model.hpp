@@ -19,6 +19,12 @@ namespace audiostretch {
 
 class Player;
 
+// The default output file name, without the extension: the title in lowercase words joined by
+// hyphens, without a leading "The", "A" or "An", then the tempo change in percent, so "The
+// Unforgettable Fire" made 7 % faster is "unforgettable-fire-7". Without a title the file name is
+// used, less a leading track number.
+[[nodiscard]] QString outputStem(const QString& title, const QString& fileName, double tempoChange);
+
 // State and commands for the main window. Links Qt Core and Gui only; widgets bind to it.
 // Field texts keep exactly what was typed; the plan is recomputed by the core on every change.
 class MainViewModel final : public QObject {
@@ -100,8 +106,11 @@ public:
     // The sample format and rate exports use: the preset's, or the chosen format at the source rate (0).
     [[nodiscard]] Encoding effectiveEncoding() const;
     [[nodiscard]] std::uint32_t outputRate() const;
+    // Follows the source's title and the tempo change (see outputStem) in the source's folder,
+    // until a name of one's own is entered. Choosing another folder for the same name keeps it.
     [[nodiscard]] QString outputPath() const { return outputPath_; }
     void setOutputPath(const QString& path);
+    [[nodiscard]] bool outputSuggested() const { return outputSuggested_; }
     [[nodiscard]] QString lastFolder() const { return lastFolder_; }
 
     // Plan
@@ -176,11 +185,13 @@ signals:
 
 private:
     void replan();
+    void updatePlan();
     void setStatus(const QString& status);
     void setJobState(JobState state);
     void appendLog(const QString& text);
     void flushProgress();
-    void suggestOutput();
+    // Re-derives the output path when it follows the source. Returns whether it changed.
+    bool suggestOutput();
     [[nodiscard]] std::optional<double> parsedTime(QString* error) const;
     void writeArtifact(const QString& path, std::string text, const QString& done);
     struct Worker {
@@ -216,6 +227,8 @@ private:
     Encoding encoding_ = Encoding::float32;
     QString outputPath_;
     bool outputSuggested_ = true;
+    QString suggestedFolder_;  // where the suggested name goes
+    QString suggestedStem_;  // the last suggested name, without the extension
     QString lastFolder_;
 
     OutputPreset outputPreset_ = OutputPreset::none;

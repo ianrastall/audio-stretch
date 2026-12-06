@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSettings>
 
@@ -155,6 +156,63 @@ QString cliPath()
     return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("audio-stretch-cli.exe"));
 }
 
+// The lowercase words of `text`: letters and digits, with accents dropped from Latin letters and
+// apostrophes joining their word ("Don't" is "dont"). Everything else separates words.
+QStringList nameWords(const QString& text)
+{
+    QStringList words;
+    QString word;
+    char32_t base = 0;
+    const auto finish = [&] {
+        if (!word.isEmpty()) {
+            words << word.normalized(QString::NormalizationForm_C);
+            word.clear();
+        }
+    };
+    for (const uint unit : text.normalized(QString::NormalizationForm_KD).toUcs4()) {
+        const auto c = static_cast<char32_t>(unit);
+        const QChar::Category category = QChar::category(c);
+        if ((category == QChar::Mark_NonSpacing || category == QChar::Mark_SpacingCombining || category == QChar::Mark_Enclosing)
+            && !word.isEmpty()) {
+            // Accents on Latin letters go ("é" is "e"); other scripts keep their marks.
+            if (base >= 0x250 || category != QChar::Mark_NonSpacing) {
+                word += QString::fromUcs4(&c, 1);
+            }
+        } else if (c == U'\'' || c == U'’' || c == U'‘' || c == U'ʼ' || c == U'`') {
+            continue;
+        } else if (QChar::isLetterOrNumber(c)) {
+            base = c;
+            const char32_t lower = QChar::toLower(c);
+            word += QString::fromUcs4(&lower, 1);
+        } else {
+            finish();
+        }
+    }
+    finish();
+    return words;
+}
+
+}
+
+QString outputStem(const QString& title, const QString& fileName, double tempoChange)
+{
+    constexpr qsizetype longest = 80;
+    QStringList words = nameWords(title);
+    if (words.isEmpty()) {
+        // "05 - Title", "05. Title", "05 Title" and "1-05 Title" lose their track number.
+        static const QRegularExpression track(QStringLiteral(R"(^\s*(?:\d{1,2}[-.])?(?:\d{1,3}\s*[-._)]\s*|\d{2,3}\s+)(?=\D))"));
+        words = nameWords(QFileInfo(fileName).completeBaseName().remove(track));
+    }
+    static const QStringList articles = { QStringLiteral("the"), QStringLiteral("a"), QStringLiteral("an") };
+    if (words.size() > 1 && articles.contains(words.front())) {
+        words.removeFirst();
+    }
+    QString name = words.isEmpty() ? QStringLiteral("audio") : words.front().left(longest);
+    for (qsizetype i = 1; i < words.size() && name.size() + 1 + words[i].size() <= longest; ++i) {
+        name += QLatin1Char('-') + words[i];
+    }
+    const double rounded = std::round(tempoChange * 100) / 100;
+    return name + QLatin1Char('-') + displayNumber(std::isfinite(rounded) ? rounded : 0, 2);
 }
 
 MainViewModel::MainViewModel(QObject* parent)
@@ -277,7 +335,12 @@ void MainViewModel::openSource(const QString& path)
     sourceError_.clear();
     sourceProgress_ = 0;
     lastFolder_ = QFileInfo(path).absolutePath();
-    suggestOutput();
+    // A new source gets its own name in its own folder once its title and the plan are known.
+    outputSuggested_ = true;
+    suggestedFolder_ = lastFolder_;
+    suggestedStem_.clear();
+    outputPath_.clear();
+    emit outputChanged();
     emit sourceChanged();
     replan();
     setStatus(QStringLiteral("Checking the source…"));
@@ -319,15 +382,22 @@ void MainViewModel::openSource(const QString& path)
     });
 }
 
-void MainViewModel::suggestOutput()
+bool MainViewModel::suggestOutput()
 {
-    if (!outputSuggested_ || sourcePath_.isEmpty()) {
-        return;
+    if (!outputSuggested_ || !plan_ || !sourceInfo_ || sourcePath_.isEmpty() || !(plan_->time_ratio > 0)) {
+        return false;
     }
-    const QFileInfo source(sourcePath_);
+    const double tempoChange = (1.0 / plan_->time_ratio - 1.0) * 100.0;
+    suggestedStem_ = outputStem(fromUtf8(sourceInfo_->title), sourcePath_, tempoChange);
+    const QString folder = suggestedFolder_.isEmpty() ? QFileInfo(sourcePath_).absolutePath() : suggestedFolder_;
     const QString extension = container_ == Container::flac ? QStringLiteral("flac") : QStringLiteral("wav");
-    outputPath_ = QDir::toNativeSeparators(source.dir().filePath(QStringLiteral("%1_stretched.%2").arg(source.completeBaseName(), extension)));
+    const QString path = QDir::toNativeSeparators(QDir(folder).filePath(QStringLiteral("%1.%2").arg(suggestedStem_, extension)));
+    if (path == outputPath_) {
+        return false;
+    }
+    outputPath_ = path;
     emit outputChanged();
+    return true;
 }
 
 void MainViewModel::setTimeMode(TimeMode mode)
@@ -523,7 +593,12 @@ void MainViewModel::setOutputPath(const QString& path)
         return;
     }
     outputPath_ = native;
-    outputSuggested_ = native.isEmpty();
+    // The same name in another folder still follows the tempo; any other name is kept as entered.
+    const QFileInfo file(native);
+    outputSuggested_ = !suggestedStem_.isEmpty() && file.isAbsolute() && file.completeBaseName() == suggestedStem_;
+    if (outputSuggested_) {
+        suggestedFolder_ = file.absolutePath();
+    }
     if (const auto container = container_for(toPath(native)); container && *container != container_) {
         container_ = *container;
         if (!supports(container_, encoding_)) {
@@ -591,6 +666,21 @@ std::optional<RenderRequest> MainViewModel::request() const
 
 void MainViewModel::replan()
 {
+    updatePlan();
+    if (suggestOutput()) {
+        updatePlan();  // the plan checks the output's extension
+    }
+    emit planChanged();
+    // A playing preview follows the new settings. Invalid fields leave it as it was.
+    if (playing_ == Playing::original || playing_ == Playing::stretched) {
+        if (const auto settings = previewSettings(playing_ == Playing::original); settings && *settings != player_->settings()) {
+            player_->setSettings(*settings);
+        }
+    }
+}
+
+void MainViewModel::updatePlan()
+{
     timeError_.clear();
     pitchError_.clear();
     planError_.clear();
@@ -613,13 +703,6 @@ void MainViewModel::replan()
             } else {
                 planError_ = fromUtf8(resolved.error());
             }
-        }
-    }
-    emit planChanged();
-    // A playing preview follows the new settings. Invalid fields leave it as it was.
-    if (playing_ == Playing::original || playing_ == Playing::stretched) {
-        if (const auto settings = previewSettings(playing_ == Playing::original); settings && *settings != player_->settings()) {
-            player_->setSettings(*settings);
         }
     }
 }
@@ -952,6 +1035,7 @@ void MainViewModel::openJob(const QString& path)
             sourceError_.clear();
             outputPath_ = fromPath(job->output);
             outputSuggested_ = false;
+            suggestedStem_.clear();
             container_ = container_for(job->output).value_or(Container::wav);
             encoding_ = job->encoding;
             outputPreset_ = job->output_rate == 44100 && job->encoding == Encoding::pcm16 ? OutputPreset::cd

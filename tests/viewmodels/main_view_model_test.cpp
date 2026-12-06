@@ -34,9 +34,9 @@ bool waitFor(const std::function<bool()>& done)
     return done();
 }
 
-QString writeTone(const QTemporaryDir& folder, double seconds = 2)
+QString writeTone(const QTemporaryDir& folder, double seconds = 2, const QString& name = QStringLiteral("tone é.wav"))
 {
-    const QString path = folder.filePath(QStringLiteral("tone é.wav"));
+    const QString path = folder.filePath(name);
     auto writer = AudioWriter::create(path.toStdWString(), Container::wav, Encoding::pcm16, 44100, 1);
     REQUIRE(writer);
     std::vector<float> samples(static_cast<std::size_t>(seconds * 44100));
@@ -46,6 +46,31 @@ QString writeTone(const QTemporaryDir& folder, double seconds = 2)
     REQUIRE(writer->write(samples.data(), samples.size()));
     REQUIRE(writer->finish());
     return path;
+}
+
+// Adds a LIST/INFO chunk with the title tag (INAM) to the end of a WAV file.
+void tagTitle(const QString& path, const QByteArray& title)
+{
+    QFile file(path);
+    REQUIRE(file.open(QIODevice::ReadWrite));
+    QByteArray wav = file.readAll();
+    REQUIRE(wav.startsWith("RIFF"));
+    const auto le32 = [](quint32 value) {
+        QByteArray bytes(4, '\0');
+        for (int i = 0; i < 4; ++i) {
+            bytes[i] = static_cast<char>(value >> (8 * i) & 0xFF);
+        }
+        return bytes;
+    };
+    QByteArray name = title + '\0';
+    if (name.size() % 2 != 0) {
+        name += '\0';
+    }
+    const QByteArray info = "INFO" + QByteArray("INAM") + le32(static_cast<quint32>(title.size() + 1)) + name;
+    wav += "LIST" + le32(static_cast<quint32>(info.size())) + info;
+    wav.replace(4, 4, le32(static_cast<quint32>(wav.size() - 8)));
+    REQUIRE(file.seek(0));
+    REQUIRE(file.write(wav) == wav.size());
 }
 
 }
@@ -88,7 +113,8 @@ TEST_CASE("opening, planning, converting, presets and rendering")
     REQUIRE(waitFor([&] { return viewModel.sourceState() != MainViewModel::SourceState::checking; }));
     REQUIRE(viewModel.sourceState() == MainViewModel::SourceState::ready);
     CHECK(viewModel.sourceInfo()->frame_count == 88200);
-    CHECK(viewModel.outputPath().endsWith(QStringLiteral("tone é_stretched.wav")));
+    // Without a title tag the name comes from the file name; a new view model starts at +5 %.
+    CHECK(viewModel.outputPath() == QDir::toNativeSeparators(folder.filePath(QStringLiteral("tone-e-5.wav"))));
     CHECK(viewModel.sourceSummary().contains(QStringLiteral("mono")));
     // A 0.3 sine at 440 Hz in one channel: -14.16 LUFS, peak -10.5 dBFS.
     CHECK(std::fabs(viewModel.sourceInfo()->loudness + 14.16) < 0.05);
@@ -98,6 +124,7 @@ TEST_CASE("opening, planning, converting, presets and rendering")
     viewModel.setTimeValue(QStringLiteral("25"));
     REQUIRE(viewModel.plan());
     CHECK(std::fabs(viewModel.plan()->expected_duration - 1.6) < 1e-9);
+    CHECK(viewModel.outputPath().endsWith(QStringLiteral("tone-e-25.wav")));
     viewModel.setTimeMode(TimeMode::duration);
     CHECK(viewModel.timeValue() == QStringLiteral("0:01.600"));
     viewModel.setTimeMode(TimeMode::bpm);
@@ -107,7 +134,7 @@ TEST_CASE("opening, planning, converting, presets and rendering")
 
     viewModel.setContainer(Container::flac);
     CHECK(viewModel.encoding() == Encoding::pcm24);
-    CHECK(viewModel.outputPath().endsWith(QStringLiteral(".flac")));
+    CHECK(viewModel.outputPath().endsWith(QStringLiteral("tone-e-25.flac")));
     viewModel.setEncoding(Encoding::float32);
     CHECK(viewModel.encoding() == Encoding::pcm24);
     CHECK(viewModel.commandPreview().contains(QStringLiteral("--tempo-change 25")));
@@ -171,6 +198,78 @@ TEST_CASE("opening, planning, converting, presets and rendering")
     CHECK(reopened.outputPreset() == Preset::hires);
     CHECK(reopened.normalize());
     CHECK(reopened.plan());
+}
+
+TEST_CASE("output names are the title in lowercase words and the tempo change")
+{
+    CHECK(outputStem(QStringLiteral("The Unforgettable Fire"), {}, 7) == QStringLiteral("unforgettable-fire-7"));
+    CHECK(outputStem(QStringLiteral("A Sort of Homecoming"), {}, 7.000000000006) == QStringLiteral("sort-of-homecoming-7"));
+    CHECK(outputStem(QStringLiteral("Don’t Stop Me Now"), {}, -5) == QStringLiteral("dont-stop-me-now--5"));
+    CHECK(outputStem(QStringLiteral("  Café del Mar (Energy 52 Remix) "), {}, 2.5) == QStringLiteral("cafe-del-mar-energy-52-remix-2.5"));
+    CHECK(outputStem(QStringLiteral("AC/DC — Back in Black"), {}, 12.346) == QStringLiteral("ac-dc-back-in-black-12.35"));
+    CHECK(outputStem(QStringLiteral("The"), {}, 0) == QStringLiteral("the-0"));
+    CHECK(outputStem(QStringLiteral("東京事変"), {}, 5) == QStringLiteral("東京事変-5"));
+    CHECK(outputStem(QStringLiteral("봄날"), {}, 5) == QStringLiteral("봄날-5"));
+    // Without a title: the file name, less a track number.
+    CHECK(outputStem({}, QStringLiteral("D:/all/05 - Smells Like Teen Spirit.flac"), 5) == QStringLiteral("smells-like-teen-spirit-5"));
+    CHECK(outputStem({}, QStringLiteral("D:/all/1-07. Bad.flac"), 5) == QStringLiteral("bad-5"));
+    CHECK(outputStem({}, QStringLiteral("D:/all/1979.flac"), 5) == QStringLiteral("1979-5"));
+    CHECK(outputStem({}, QStringLiteral("D:/all/2 Become 1.flac"), 5) == QStringLiteral("2-become-1-5"));
+    CHECK(outputStem({}, QStringLiteral("D:/all/!!!.wav"), 5) == QStringLiteral("audio-5"));
+    const QString longest = outputStem(QString(40, QLatin1Char('x')) + QStringLiteral(" ") + QString(40, QLatin1Char('y')), {}, 5);
+    CHECK(longest == QString(40, QLatin1Char('x')) + QStringLiteral("-5"));
+}
+
+TEST_CASE("the output name follows the title and the tempo until one is entered")
+{
+    QTemporaryDir folder;
+    REQUIRE(folder.isValid());
+    const QString source = writeTone(folder, 2, QStringLiteral("05 - track.wav"));
+    tagTitle(source, "The Unforgettable Fire");
+    const auto at = [&](const QString& name) { return QDir::toNativeSeparators(folder.filePath(name)); };
+
+    MainViewModel viewModel;
+    viewModel.openSource(source);
+    CHECK(viewModel.outputPath().isEmpty());
+    REQUIRE(waitFor([&] { return viewModel.sourceState() == MainViewModel::SourceState::ready; }));
+    CHECK(viewModel.sourceInfo()->title == "The Unforgettable Fire");
+    viewModel.setTimeValue(QStringLiteral("7"));
+    CHECK(viewModel.outputPath() == at(QStringLiteral("unforgettable-fire-7.wav")));
+    viewModel.setTimeValue(QStringLiteral("-12.5"));
+    CHECK(viewModel.outputPath() == at(QStringLiteral("unforgettable-fire--12.5.wav")));
+    // Every way of setting the time gives the tempo change.
+    viewModel.setTimeMode(TimeMode::tempo_multiplier);
+    CHECK(viewModel.timeValue() == QStringLiteral("0.875"));
+    CHECK(viewModel.outputPath() == at(QStringLiteral("unforgettable-fire--12.5.wav")));
+    viewModel.setTimeValue(QStringLiteral("1.1"));
+    CHECK(viewModel.outputPath() == at(QStringLiteral("unforgettable-fire-10.wav")));
+    viewModel.setTimeMode(TimeMode::tempo_change);
+    // An invalid value keeps the last name.
+    viewModel.setTimeValue(QStringLiteral("x"));
+    CHECK(viewModel.outputPath() == at(QStringLiteral("unforgettable-fire-10.wav")));
+
+    // The same name in another folder keeps following the tempo there.
+    QDir(folder.path()).mkdir(QStringLiteral("out"));
+    viewModel.setOutputPath(at(QStringLiteral("out/unforgettable-fire-10.wav")));
+    CHECK(viewModel.outputSuggested());
+    viewModel.setTimeValue(QStringLiteral("7"));
+    CHECK(viewModel.outputPath() == at(QStringLiteral("out/unforgettable-fire-7.wav")));
+    viewModel.setContainer(Container::flac);
+    CHECK(viewModel.outputPath() == at(QStringLiteral("out/unforgettable-fire-7.flac")));
+    viewModel.setContainer(Container::wav);
+
+    // A name of one's own is kept, including while it is being typed.
+    viewModel.setOutputPath(QString());
+    CHECK(viewModel.outputPath().isEmpty());
+    viewModel.setOutputPath(at(QStringLiteral("my mix.wav")));
+    CHECK_FALSE(viewModel.outputSuggested());
+    viewModel.setTimeValue(QStringLiteral("3"));
+    CHECK(viewModel.outputPath() == at(QStringLiteral("my mix.wav")));
+
+    // Choosing a source again starts over in its folder.
+    viewModel.openSource(source);
+    REQUIRE(waitFor([&] { return viewModel.sourceState() == MainViewModel::SourceState::ready; }));
+    CHECK(viewModel.outputPath() == at(QStringLiteral("unforgettable-fire-3.wav")));
 }
 
 TEST_CASE("render jobs with maps are refused")

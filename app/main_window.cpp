@@ -35,6 +35,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -213,10 +214,9 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     auto* scroll = new QScrollArea;
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    auto* content = new QWidget(scroll);
-    auto* column = new QVBoxLayout(content);
-    column->setContentsMargins(12, 12, 12, 12);
-    column->setSpacing(16);
+    // Two columns from 760 px: room for two groups of about 360 px with the margins and spacing.
+    auto* content = new PairedColumns(760, scroll);
+    groups_ = content;
     scroll->setWidget(content);
 
     // Source
@@ -240,7 +240,7 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     sourceLayout->addWidget(sourceProgress_);
     sourceError_ = errorCaption(source);
     sourceLayout->addWidget(sourceError_);
-    column->addWidget(source);
+    sourceLayout->addStretch(1);
     connect(open, &QPushButton::clicked, this, &MainWindow::openAudio);
 
     // Preview
@@ -260,21 +260,25 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
         button->setAutoDefault(false);
         transport->addWidget(button);
     }
+    transport->addStretch(1);
     previewButton_->setCheckable(true);
     originalButton_->setCheckable(true);
+    previewLayout->addLayout(transport);
+    auto* seekRow = new QHBoxLayout;
+    seekRow->setSpacing(8);
     position_ = new QSlider(Qt::Horizontal, preview);
     position_->setSingleStep(1000);
     position_->setPageStep(5000);
     position_->setToolTip(QStringLiteral("Position in the source"));
     positionText_ = new QLabel(preview);
-    transport->addWidget(position_, 1);
-    transport->addWidget(positionText_);
-    previewLayout->addLayout(transport);
+    seekRow->addWidget(position_, 1);
+    seekRow->addWidget(positionText_);
+    previewLayout->addLayout(seekRow);
     auto* previewHelp = textLabel(preview);
     previewHelp->setText(QStringLiteral("Changes to the settings are heard while the preview plays. Switching between Stretched and "
                                         "Original (Ctrl+B) keeps the place in the source."));
     previewLayout->addWidget(previewHelp);
-    column->addWidget(preview);
+    previewLayout->addStretch(1);
 
     connect(previewButton_, &QPushButton::clicked, &viewModel_, &MainViewModel::previewStretched);
     connect(originalButton_, &QPushButton::clicked, &viewModel_, &MainViewModel::previewOriginal);
@@ -310,7 +314,6 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     timeForm->addRow(targetBpmLabel_, targetBpm_);
     timeError_ = errorCaption(time);
     timeForm->addRow(QString(), timeError_);
-    column->addWidget(time);
 
     connect(timeMode_, &QComboBox::currentIndexChanged, this, [this] {
         viewModel_.setTimeMode(static_cast<TimeMode>(timeMode_->currentData().toInt()));
@@ -338,7 +341,6 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     pitchForm->addRow(QString(), pitchError_);
     formants_ = new QCheckBox(QStringLiteral("Preserve formants"), pitch);
     pitchForm->addRow(QString(), formants_);
-    column->addWidget(pitch);
 
     connect(pitchMode_, &QComboBox::currentIndexChanged, this, [this] {
         viewModel_.setPitchMode(static_cast<PitchMode>(pitchMode_->currentData().toInt()));
@@ -350,7 +352,9 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
 
     // Processing
     auto* processing = new QGroupBox(QStringLiteral("Processing"), content);
-    auto* processingForm = formLayout(processing);
+    auto* processingLayout = new QVBoxLayout(processing);
+    processingLayout->setContentsMargins(12, 12, 12, 12);
+    processingLayout->setSpacing(8);
     normalize_ = new QCheckBox(QStringLiteral("Bring the source to −16 LUFS before stretching"), processing);
     normalize_->setToolTip(QStringLiteral("Leaves headroom so the stretched audio rarely clips. A quiet source is raised only until its "
                                           "peaks reach −1 dBFS."));
@@ -362,14 +366,21 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     pitchHq_ = new QCheckBox(QStringLiteral("High-quality pitch shifting"), processing);
     centreFocus_ = new QCheckBox(QStringLiteral("Centre focus for stereo sources"), processing);
     for (QCheckBox* box : {normalize_, clamp_, realtime_, shortWindow_, pitchHq_, centreFocus_}) {
-        processingForm->addRow(QString(), box);
+        processingLayout->addWidget(box);
     }
+    auto* debugRow = new QHBoxLayout;
+    debugRow->setSpacing(8);
+    auto* debugLabel = new QLabel(QStringLiteral("Rubber Band debug level"), processing);
     debugLevel_ = new QSpinBox(processing);
     debugLevel_->setRange(0, 3);
-    processingForm->addRow(QStringLiteral("Rubber Band debug level"), debugLevel_);
+    debugLabel->setBuddy(debugLevel_);
+    debugRow->addWidget(debugLabel);
+    debugRow->addWidget(debugLevel_);
+    debugRow->addStretch(1);
+    processingLayout->addLayout(debugRow);
     diagnosticTicks_ = new QCheckBox(QStringLiteral("Allow the audible ticks that level 3 adds to the output"), processing);
-    processingForm->addRow(QString(), diagnosticTicks_);
-    column->addWidget(processing);
+    processingLayout->addWidget(diagnosticTicks_);
+    processingLayout->addStretch(1);
 
     connect(realtime_, &QCheckBox::toggled, &viewModel_, &MainViewModel::setRealtime);
     connect(shortWindow_, &QCheckBox::toggled, &viewModel_, &MainViewModel::setShortWindow);
@@ -422,8 +433,10 @@ QWidget* audiostretch::ui::MainWindow::buildTransformPane()
     outputForm->addRow(QString(), jobText_);
     resultText_ = textLabel(output);
     outputForm->addRow(QString(), resultText_);
-    column->addWidget(output);
-    column->addStretch(1);
+
+    content->addPair(source, preview);
+    content->addPair(time, pitch);
+    content->addPair(processing, output);
 
     connect(container_, &QComboBox::currentIndexChanged, this, [this] {
         viewModel_.setContainer(static_cast<Container>(container_->currentData().toInt()));
@@ -989,11 +1002,22 @@ bool audiostretch::ui::MainWindow::smokeTest()
     QApplication::sendEvent(timeMode_, &wheel);
     const bool wheelGuarded = timeMode_->currentIndex() == timeModeBefore;
 
+    // The groups sit side by side in a wide pane and one under another in a narrow one.
+    const auto resizeGroups = [this](QSize size) {
+        QResizeEvent event(size, groups_->size());
+        QApplication::sendEvent(groups_, &event);
+    };
+    resizeGroups(QSize(1000, 600));
+    const bool sideBySide = groups_->columns() == 2;
+    resizeGroups(QSize(600, 600));
+    const bool stacked = groups_->columns() == 1;
+    resizeGroups(groups_->size());
+
     timeValue_->setText(QStringLiteral("x"));
     viewModel_.setTimeValue(QStringLiteral("x"));
     const bool errorShown = !viewModel_.timeError().isEmpty() && timeError_->isVisible();
     viewModel_.setTimeValue(QStringLiteral("5"));
     const bool errorCleared = !timeError_->isVisible();
-    return settingsShown && referenceShown && previewIdle && cdFixed && presetsExclusive && presetsCleared && wheelGuarded && errorShown
-        && errorCleared;
+    return settingsShown && referenceShown && previewIdle && cdFixed && presetsExclusive && presetsCleared && wheelGuarded && sideBySide
+        && stacked && errorShown && errorCleared;
 }

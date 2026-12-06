@@ -22,6 +22,8 @@ public:
     [[nodiscard]] std::uint32_t channels() const noexcept;
     [[nodiscard]] std::uint32_t bit_depth() const noexcept;
     [[nodiscard]] const std::string& codec() const noexcept;
+    // The title tag, UTF-8, or empty when the file has none.
+    [[nodiscard]] const std::string& title() const noexcept;
     [[nodiscard]] bool lossy() const noexcept;
     // The container's duration estimate in seconds, or 0. Exact counts come from decoding.
     [[nodiscard]] double estimated_duration() const noexcept;

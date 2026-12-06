@@ -182,6 +182,7 @@ TEST_CASE("jobs round-trip and Jupiter 0.2 and 0.3 jobs open")
     request.maps.pitch_kind = MapKind::frequency;
     request.maps.pitch_points = { { 0, 1.5 } };
     request.source_info = source();
+    request.source_info->title = "The Unforgettable Fire é 音";
 
     const auto parsed = parse_job(job_json(request));
     REQUIRE(parsed);
@@ -194,6 +195,7 @@ TEST_CASE("jobs round-trip and Jupiter 0.2 and 0.3 jobs open")
     CHECK(parsed->maps.pitch_kind == MapKind::frequency);
     REQUIRE(parsed->source_info);
     CHECK(parsed->source_info->sha256 == "source");
+    CHECK(parsed->source_info->title == "The Unforgettable Fire é 音");
 
     const auto legacy = parse_job(R"({"input":"a.wav","output":"b.wav","tempo_change":7,"encoding":"24","transform":null})");
     REQUIRE(legacy);

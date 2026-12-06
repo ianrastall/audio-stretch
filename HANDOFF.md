@@ -1,5 +1,21 @@
 # Handoff
 
+## 6 December 2026 · 0.7.0
+
+Ian asked for output names made from the song title and the tempo change, and for a more compact Transform pane.
+
+- **Output names.**
+  - The suggested output is the title tag in lowercase words joined by hyphens, without a leading "The", "A" or "An", then the tempo change in percent, in the source's folder: "The Unforgettable Fire" at +7 % is `unforgettable-fire-7.wav`.
+  - Slower is negative (`--12.5`). Two decimals at most. Accents on Latin letters are dropped and apostrophes join words. Other scripts are kept. The name stops at 80 characters, at a word boundary.
+  - Without a title tag, the file name is used without a leading track number (`05 - `, `1-07. `).
+  - The tempo change comes from the plan, so speed, BPM, time ratio and duration modes name the file the same way.
+  - The name follows every change to the time settings. Choosing the same name in another folder keeps it following there. Any other name, including a cleared field, is kept as entered until a source is opened again.
+  - `probe` reads the title from the container or the audio stream (`AudioInfo::title`, `title` in jobs and receipts). Tags that are not valid UTF-8 are ignored.
+- **Two columns.** The Transform groups are laid out in pairs: Source and Preview, Time and Pitch, Processing and Output (`PairedColumns`, two columns from 760 px, one below that). The Preview slider has its own row. Processing lists its options without the form's label column. At the default size with the Plan pane open, everything fits without scrolling.
+- Tests pass in Debug and Release. New cases cover the name rules (articles, apostrophes, accents, CJK and Hangul, track numbers, length, rounding), a tagged WAV followed through tempo, mode, folder and format changes, a name of one's own, and the job round trip of the title. The smoke test checks the one- and two-column arrangements.
+- 0.7.0 is installed on Ian's machine and was checked by eye with "Smells Like Teen Spirit" open (`smells-like-teen-spirit-14.wav`).
+- Running `AudioStretch.exe` from `build\windows-msvc-release\bin` fails with Qt's missing platform plugin error: the plugins are only staged by `installer\build.ps1`. Check the window from the installed app.
+
 ## 6 December 2026 · 0.6.0
 
 Ian reported that 0.5.0 often had to be force-closed, that scrolling the page changed the dropdowns, that the maps were not useful, and that the clipping restart should be avoided. He also asked for fixed 16-bit 44.1 kHz and 24-bit 96 kHz output and for R3 Finer.
